@@ -117,7 +117,30 @@ Notes:
   reach the repo. Root on the client can, during the run; that's inherent.
 - With borg 1, `--append-only` on the serve side means a compromised client
   can add archives but can't delete history. Server-local prune still works
-  because it doesn't go through `borg serve`.
+  because it doesn't go through `borg serve`. **Append-only is on by
+  default**; a repo can set `append_only = false`.
+
+### Client login modes
+
+Not prescribed: each host picks what fits, and the tool works the same way in
+all three cases. Only `ssh.user` and `borg_command` differ.
+
+| Mode | `ssh.user` | `borg_command` ends with | Backs up |
+|---|---|---|---|
+| Root | `root` | `borg` | everything |
+| User + sudo | `backup` (or anyone) | `sudo --preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO borg` | everything the sudoers rule allows |
+| Plain user | you | `borg` | only files that user can read (e.g. your home on your desktop) |
+
+- In every mode, the server's key in `authorized_keys` should use
+  `restrict,port-forwarding` (or at least `no-pty,no-agent-forwarding,no-X11-forwarding`).
+  A forced command isn't possible, because the server sends a different
+  bootstrap script each run.
+- In plain-user mode, unreadable files are normal. Borg reports them as
+  warnings (exit code 1). Record the run as "succeeded with warnings", show
+  the count, and don't fail it.
+- Borg's cache lives in the login user's `~/.cache/borg` (or root's, with sudo
+  unless `-H` is set). The docs should say so, because moving between modes
+  rebuilds the cache.
 
 ### Split-brain operations
 
@@ -140,6 +163,15 @@ Notes:
 - **SQLite is a cache; the repo is the truth.** After every create and prune,
   reconcile: list the repo's archives; index the new ones, and drop rows for
   archives that are gone. A `burrow reindex` command rebuilds everything.
+- **Tamper check (append-only repos).** In borg 1, a client's delete in an
+  append-only repo is held back rather than refused, and a later server-side
+  prune or compact makes it permanent. So after every client job, before any
+  maintenance, compare the repo's archive list with the index. If an archive
+  is missing that burrow didn't prune itself, **freeze the repo**: no prune,
+  compact or check; show a red banner in the UI with the missing archives and
+  the last client run; log loudly. `burrow unfreeze <repo>` clears it, after a
+  human has looked (the borg docs explain how to roll back the repo's
+  transaction log). Do the same check for borg 2 once its equivalent is known.
 
 ### Borg 1 vs 2
 
@@ -170,8 +202,13 @@ ssh_key     = "/etc/burrow/id_ed25519"     # server → clients
 known_hosts = "/etc/burrow/known_hosts"
 
 [server.web]
-listen   = "127.0.0.1:8484"                # put behind Tailscale/reverse proxy
-htpasswd = "/etc/burrow/htpasswd"
+listen = "0.0.0.0:8484"                     # behind a TLS reverse proxy
+origin = "https://backup.example.com"       # what the browser sees; sets the RP ID
+
+[[server.web.passkeys]]                     # paste from the setup page; none = setup mode
+name          = "yubikey-5c"
+credential_id = "base64url…"
+public_key    = "base64url-COSE…"           # public half only; not a secret
 
 [defaults]
 borg_command = ["borg"]
@@ -194,7 +231,18 @@ path            = "/srv/borg/laptop"
 borg_version    = 1                         # 1 | 2
 passphrase_file = "/etc/burrow/secrets/laptop"   # 0600, never inline
 
-[hosts.laptop]
+[repos.desktop]
+path            = "/srv/borg/desktop"
+borg_version    = 1
+passphrase_file = "/etc/burrow/secrets/desktop"
+
+[hosts.desktop]                             # plain-user mode: my own files, no root
+repo         = "desktop"
+ssh          = { user = "me", host = "desktop.lan" }
+borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=burrow", "--why=backup", "borg"]
+sources      = ["/home/me"]
+
+[hosts.laptop]                              # user + sudo mode
 repo        = "laptop"
 ssh         = { user = "backup", host = "laptop.lan", port = 22 }
 wake_on_lan = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }  # optional
@@ -273,9 +321,46 @@ JS build step.
 - **Runs:** history and full logs.
 - **Browse:** repo → archive → directory tree; file metadata; download a file
   (`extract --stdout`) or a directory as tar (`export-tar`), streamed.
-- **Read-only apart from "run now" and "cancel".** It never edits config.
-- It can download every backed-up file, so it binds to localhost by default
-  and requires auth.
+- **Read-only apart from "run now", "cancel" and "unfreeze".** It never
+  edits config.
+
+### Auth: passkeys only, no passwords
+
+The UI can download every backed-up file, so every page except the login and
+setup pages requires a session. A reverse proxy is assumed for TLS, **not**
+for auth.
+
+- **Passkeys are in the TOML** (`[[server.web.passkeys]]`): name, credential
+  ID, COSE public key. All of these are public, so the config file stays
+  secret-free. The sign counter, for hardware keys that keep one, is stored
+  in SQLite keyed by credential ID. Synced passkeys always report 0, and that
+  is accepted.
+- **Setup mode** (no passkeys configured):
+  - At startup, generate a 256-bit random setup token and log it to the
+    console as a full URL: `SETUP: open https://backup.example.com/setup#<token>`.
+    Putting the token after `#` keeps it out of proxy access logs; the page
+    script posts it.
+  - The token only allows registering a passkey. It is not a login. It's
+    valid until a passkey is in the config, at most 60 minutes, and a restart
+    issues a new one.
+  - After registration, the page shows the `[[server.web.passkeys]]` snippet
+    to paste into the config, then `burrow reload` (or SIGHUP, or restart).
+    While at least one passkey is configured, `/setup` doesn't exist.
+- **Adding more passkeys later:** a logged-in session can register another
+  and gets a snippet the same way.
+- **Recovery:** delete all passkeys from the TOML and restart; the server is
+  back in setup mode with a fresh token in the log.
+- **Origin:** `server.web.origin` is required and explicit (it sets the RP
+  ID). Don't derive it from `Host` / `X-Forwarded-*` headers. WebAuthn needs
+  HTTPS or `localhost`; for plain-HTTP access on a LAN, document the
+  `ssh -L 8484:localhost:8484` route.
+- **Sessions:** a random session ID in a cookie (`HttpOnly; Secure;
+  SameSite=Strict`), stored server-side in SQLite, with idle and absolute
+  expiry. State-changing actions are POST-only, and the server checks that
+  `Origin` equals the configured origin.
+- **Library:** `webauthn-rs`. Verify at M5 that its credential type can be
+  built from, and written as, the three TOML fields. If not, store its
+  serialized form in one `passkey = "…"` string field instead.
 
 ## Tech choices (decided)
 
@@ -293,6 +378,8 @@ JS build step.
   - logging: `tracing`
   - durations: `humantime`
   - unix permissions and signals: `nix`
+  - passkeys: `webauthn-rs`
+  - randomness: `getrandom` (setup token, session IDs)
 
   Keep this list short; justify any addition.
 - **Build:** static musl binary (`x86_64-unknown-linux-musl`, and
@@ -353,11 +440,11 @@ tests/integration/   docker compose server + client(s)
 |---|---|---|
 | M0 | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4 | `borg create` from a client into a server repo works; the client has no key; the passphrase doesn't show in `ps` |
 | M1 | Cargo project, config model + validation, `BorgBackend` V1, `burrow run <host>`: ControlMaster, preflight, listener, forward, create, teardown, logs to file | Backs up a real host; Ctrl-C cleans up on both ends |
-| M2 | Repo ops: `init`, per-repo lock, prune + compact after create, `check` | Retention applied; no lock collisions under concurrent triggers |
+| M2 | Repo ops: `init`, per-repo lock, prune + compact after create, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
 | M3 | SQLite index + reconcile; `burrow index/reindex` | Index matches the repo after create and prune; indexes 1M entries in under a minute |
 | M4 | Daemon scheduler: due/window/probe/WoL, retries, `host_state` | A sleeping host gets backed up within one probe interval of waking |
-| M5 | Web UI | Browse and download work for an archive with more than 1M files without slowness |
-| M6 | Container (Dockerfile above), compose example, install docs, client setup docs (authorized_keys with `restrict`, sudoers, polkit) | A fresh install from the README works; image size recorded |
+| M5 | Web UI, passkey auth, setup mode, `burrow reload` | Browse and download work for an archive with more than 1M files without slowness; first start under podman → token in the log → passkey registered → login works |
+| M6 | Container (Dockerfile above), compose/podman example, install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit) | A fresh install from the README works; image size recorded |
 | M7 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
 | M8 (later) | Restore to client through the tunnel; notifications (webhook/ntfy) | — |
 
@@ -372,7 +459,14 @@ tests/integration/   docker compose server + client(s)
   - Interrupted backup: kill the ssh link, then resume.
   - Prune + reindex.
   - Append-only (borg 1): a client-initiated `borg delete` through the
-    tunnel fails.
+    tunnel doesn't remove the archive, the tamper check freezes the repo, and
+    a later prune refuses to run.
+  - All three login modes: root, user + sudo, plain user (where unreadable
+    files give "succeeded with warnings").
+  - Auth: every route except login/setup needs a session; the setup token
+    stops working once a passkey is configured, and after it expires; a POST
+    with the wrong `Origin` is rejected. Use a software authenticator (e.g.
+    `webauthn-rs`'s test authenticator) so CI needs no browser.
   - Another local user on the client can't connect to the socket.
   - The passphrase isn't visible in `ps` on either side.
   - Cleanup leaves no sockets or dirs behind.
@@ -387,11 +481,12 @@ Made:
 3. Borg 1.4 for real data; borg 2 supported per repo, for testing until it's
    final.
 4. Alpine container, pinned release.
+5. Client login: not prescribed. Root, user + sudo, and plain user are all
+   supported and documented (see "Client login modes").
+6. Append-only on by default, with the tamper check. Borg 2's equivalent is
+   still to be verified.
+7. Web UI auth: passkeys only, public halves in the TOML, a one-time setup
+   token in the console log; no passwords. A reverse proxy is assumed for
+   TLS, not for auth.
 
-Still open:
-5. Do clients ssh in as root, or as a user plus sudo? (Recommended: a
-   dedicated user, `authorized_keys` with `restrict,port-forwarding`, and a
-   sudoers rule for borg.)
-6. Append-only on by default? (Recommended: yes, for borg 1. For borg 2,
-   decide once its equivalent is checked.)
-7. Web UI auth: htpasswd basic auth, or rely on a reverse proxy / Tailscale.
+Still open: none.
