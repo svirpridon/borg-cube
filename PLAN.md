@@ -1,6 +1,6 @@
-# burrow — plan
+# cube — plan
 
-Working name; rename freely. A small, config-file-driven borg backup system
+A small, config-file-driven borg backup system
 where **borg runs on the machine being backed up, but the repository and all
 repository credentials stay on the backup server.** The client is reached over
 SSH and talks to the repo only through a reverse-forwarded unix socket that
@@ -50,10 +50,10 @@ exists for the length of one job.
 ```
  backup server (container)                            client (sleepy laptop)
  ┌──────────────────────────────────┐                 ┌──────────────────────────────┐
- │ burrow daemon (Rust)             │   ssh (server's │                              │
+ │ cube daemon (Rust)             │   ssh (server's │                              │
  │  ├ scheduler (due + reachable)   │   key → client) │  sshd                        │
  │  ├ runner ──────────── ControlMaster ─────────────▶│   │                          │
- │  │   └ job socket listener       │                 │   ├ -R  /tmp/burrow.X/s.sock │
+ │  │   └ job socket listener       │                 │   ├ -R  /tmp/cube.X/s.sock │
  │  │       └ borg serve / borg2    │◀── forwarded ───│   │      ▲                   │
  │  │         serve (restricted)    │    unix socket  │   │      │ socat/python relay│
  │  │                               │                 │   │      │ (BORG_RSH)        │
@@ -74,7 +74,7 @@ Per job:
    The tool owns this ssh config (known_hosts file, identity file); it does not
    use `~/.ssh/config`.
 2. **Preflight over the master:** `uname`, `<borg_command> --version`, find a
-   relay (`socat`, else `python3`, else `nc -U`), `mktemp -d /tmp/burrow.XXXXXX`
+   relay (`socat`, else `python3`, else `nc -U`), `mktemp -d /tmp/cube.XXXXXX`
    (mode 0700). Refuse a client borg whose major version differs from the
    repo's `borg_version`.
 3. **Server-side listener (in the daemon, no socat):** a unix socket at
@@ -96,7 +96,7 @@ Per job:
    set -eu
    export BORG_PASSPHRASE='...'          # only in this process's env
    export BORG_RSH="sh -c 'exec socat - UNIX-CONNECT:<clientdir>/s.sock' relay"
-   export BORG_REPO='ssh://burrow<repo_path>'
+   export BORG_REPO='ssh://cube<repo_path>'
    exec <borg_command...> create <version-specific args> <sources> <excludes>
    ```
    `sh -c '…' relay` discards the `host borg serve …` arguments borg appends to
@@ -162,14 +162,14 @@ all three cases. Only `ssh.user` and `borg_command` differ.
   defence.
 - **SQLite is a cache; the repo is the truth.** After every create and prune,
   reconcile: list the repo's archives; index the new ones, and drop rows for
-  archives that are gone. A `burrow reindex` command rebuilds everything.
+  archives that are gone. A `cube reindex` command rebuilds everything.
 - **Tamper check (append-only repos).** In borg 1, a client's delete in an
   append-only repo is held back rather than refused, and a later server-side
   prune or compact makes it permanent. So after every client job, before any
   maintenance, compare the repo's archive list with the index. If an archive
-  is missing that burrow didn't prune itself, **freeze the repo**: no prune,
+  is missing that cube didn't prune itself, **freeze the repo**: no prune,
   compact or check; show a red banner in the UI with the missing archives and
-  the last client run; log loudly. `burrow unfreeze <repo>` clears it, after a
+  the last client run; log loudly. `cube unfreeze <repo>` clears it, after a
   human has looked (the borg docs explain how to roll back the repo's
   transaction log). Do the same check for borg 2 once its equivalent is known.
 
@@ -197,9 +197,9 @@ config change plus `borg2 transfer`.
 
 ```toml
 [server]
-state_dir   = "/var/lib/burrow"            # sqlite, logs, runtime sockets
-ssh_key     = "/etc/burrow/id_ed25519"     # server → clients
-known_hosts = "/etc/burrow/known_hosts"
+state_dir   = "/var/lib/cube"            # sqlite, logs, runtime sockets
+ssh_key     = "/etc/cube/id_ed25519"     # server → clients
+known_hosts = "/etc/cube/known_hosts"
 
 [server.web]
 listen = "0.0.0.0:8484"                     # behind a TLS reverse proxy
@@ -229,17 +229,17 @@ monthly = 12
 [repos.laptop]
 path            = "/srv/borg/laptop"
 borg_version    = 1                         # 1 | 2
-passphrase_file = "/etc/burrow/secrets/laptop"   # 0600, never inline
+passphrase_file = "/etc/cube/secrets/laptop"   # 0600, never inline
 
 [repos.desktop]
 path            = "/srv/borg/desktop"
 borg_version    = 1
-passphrase_file = "/etc/burrow/secrets/desktop"
+passphrase_file = "/etc/cube/secrets/desktop"
 
 [hosts.desktop]                             # plain-user mode: my own files, no root
 repo         = "desktop"
 ssh          = { user = "me", host = "desktop.lan" }
-borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=burrow", "--why=backup", "borg"]
+borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=cube", "--why=backup", "borg"]
 sources      = ["/home/me"]
 
 [hosts.laptop]                              # user + sudo mode
@@ -249,7 +249,7 @@ wake_on_lan = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }  # opti
 borg_command = [
   "systemd-inhibit",
   "--what=sleep:idle:handle-lid-switch",
-  "--who=burrow",
+  "--who=cube",
   "--why=backup in progress",
   "--mode=block",
   "sudo", "--preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO",
@@ -267,7 +267,7 @@ every = "12h"
 Validation is strict (`#[serde(deny_unknown_fields)]`): unknown keys are
 errors, paths are absolute, every host's repo exists, durations parse.
 Host tables inherit from `[defaults]`; a host's value replaces the default and
-is not merged with it. `burrow check-config` prints the resolved config.
+is not merged with it. `cube check-config` prints the resolved config.
 
 ## Sleepy machines
 
@@ -344,7 +344,7 @@ for auth.
     valid until a passkey is in the config, at most 60 minutes, and a restart
     issues a new one.
   - After registration, the page shows the `[[server.web.passkeys]]` snippet
-    to paste into the config, then `burrow reload` (or SIGHUP, or restart).
+    to paste into the config, then `cube reload` (or SIGHUP, or restart).
     While at least one passkey is configured, `/setup` doesn't exist.
 - **Adding more passkeys later:** a logged-in session can register another
   and gets a snippet the same way.
@@ -364,7 +364,7 @@ for auth.
 
 ## Tech choices (decided)
 
-- **Rust, stable toolchain, one binary** (`burrow`), with subcommands:
+- **Rust, stable toolchain, one binary** (`cube`), with subcommands:
   `daemon`, `run <host>`, `prune <repo>`, `index`, `reindex`,
   `check-config`, `status`. The CLI subcommands talk to a running daemon over
   a local unix socket, or do the work directly when no daemon is running.
@@ -401,7 +401,7 @@ A multi-stage `Dockerfile`:
    - packages: `borgbackup` (1.4.x, from apk), `openssh-client`, the borg 2
      runtime libs (openssl, lz4-libs, zstd-libs, xxhash, acl-libs)
    - copy in `/opt/borg2` and symlink `/usr/local/bin/borg2`
-   - copy in `/usr/local/bin/burrow`
+   - copy in `/usr/local/bin/cube`
    - no socat needed on the server.
 
 Borg's official standalone binaries are built for glibc and won't run on
@@ -409,7 +409,7 @@ Alpine, so borg 2 is built from source. Record the actual image size at M6
 (estimate: ~110–130 MB, almost all borg + Python). A build argument
 `WITH_BORG2=0` gives a smaller image with borg 1 only.
 
-Volumes: `/etc/burrow` (config, keys, secrets; read-only), `/var/lib/burrow`
+Volumes: `/etc/cube` (config, keys, secrets; read-only), `/var/lib/cube`
 (state), `/srv/borg` (repos).
 
 ## Code layout
@@ -439,11 +439,11 @@ tests/integration/   docker compose server + client(s)
 | # | Deliverable | Done when |
 |---|---|---|
 | M0 | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4 | `borg create` from a client into a server repo works; the client has no key; the passphrase doesn't show in `ps` |
-| M1 | Cargo project, config model + validation, `BorgBackend` V1, `burrow run <host>`: ControlMaster, preflight, listener, forward, create, teardown, logs to file | Backs up a real host; Ctrl-C cleans up on both ends |
+| M1 | Cargo project, config model + validation, `BorgBackend` V1, `cube run <host>`: ControlMaster, preflight, listener, forward, create, teardown, logs to file | Backs up a real host; Ctrl-C cleans up on both ends |
 | M2 | Repo ops: `init`, per-repo lock, prune + compact after create, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
-| M3 | SQLite index + reconcile; `burrow index/reindex` | Index matches the repo after create and prune; indexes 1M entries in under a minute |
+| M3 | SQLite index + reconcile; `cube index/reindex` | Index matches the repo after create and prune; indexes 1M entries in under a minute |
 | M4 | Daemon scheduler: due/window/probe/WoL, retries, `host_state` | A sleeping host gets backed up within one probe interval of waking |
-| M5 | Web UI, passkey auth, setup mode, `burrow reload` | Browse and download work for an archive with more than 1M files without slowness; first start under podman → token in the log → passkey registered → login works |
+| M5 | Web UI, passkey auth, setup mode, `cube reload` | Browse and download work for an archive with more than 1M files without slowness; first start under podman → token in the log → passkey registered → login works |
 | M6 | Container (Dockerfile above), compose/podman example, install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit) | A fresh install from the README works; image size recorded |
 | M7 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
 | M8 (later) | Restore to client through the tunnel; notifications (webhook/ntfy) | — |

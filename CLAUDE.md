@@ -1,4 +1,4 @@
-# burrow
+# cube
 
 Read `PLAN.md` before doing anything; it is the design and the milestone list.
 
