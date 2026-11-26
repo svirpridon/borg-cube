@@ -50,10 +50,10 @@ exists for the length of one job.
 ```
  backup server (container)                            client (sleepy laptop)
  ┌──────────────────────────────────┐                 ┌──────────────────────────────┐
- │ cube daemon (Rust)             │   ssh (server's │                              │
+ │ cube daemon (Rust)               │   ssh (server's │                              │
  │  ├ scheduler (due + reachable)   │   key → client) │  sshd                        │
  │  ├ runner ──────────── ControlMaster ─────────────▶│   │                          │
- │  │   └ job socket listener       │                 │   ├ -R  /tmp/cube.X/s.sock │
+ │  │   └ job socket listener       │                 │   ├ -R  /tmp/cube.X/s.sock   │
  │  │       └ borg serve / borg2    │◀── forwarded ───│   │      ▲                   │
  │  │         serve (restricted)    │    unix socket  │   │      │ socat/python relay│
  │  │                               │                 │   │      │ (BORG_RSH)        │
