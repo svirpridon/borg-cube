@@ -30,6 +30,19 @@ exists for the length of one job.
 - Repos on a third machine (possible later: the server-side socket can be
   connected to `ssh repohost borg serve` instead of a local `borg serve`).
 
+## Prior art (checked 2026-11)
+
+- Borg's own docs, "Backing up in pull mode" (socat section): the upstream
+  write-up of this tunnel. https://borgbackup.readthedocs.io/en/latest/deployment/pull-backup.html
+- `u1735067/bbbs` (bash wrappers, last commit 2021) and
+  `horazont/borg-pull-wrappers` (Go, 1 commit, 2019): unmaintained
+  implementations of the same trick. Useful references for M0, not for reuse.
+- BackupPC: a pull model with a web UI, built for laptops that come and go,
+  but it uses rsync and isn't borg. Rejected because there's no client-side
+  encryption or borg dedup, and its config is Perl.
+- Borg web UIs (borg-ui, Borgitory, borgmatic UIs): none does pull through a
+  tunnel; they browse archives through FUSE mounts, not an index.
+
 ## Architecture
 
 ```
