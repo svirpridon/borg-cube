@@ -139,8 +139,9 @@ pub struct Web {
 #[serde(deny_unknown_fields)]
 pub struct Passkey {
     pub name: String,
-    pub credential_id: String,
-    pub public_key: String,
+    /// `webauthn-rs`'s serialized passkey, base64url (the setup page prints
+    /// it).
+    pub passkey: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -333,24 +334,18 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
             }
         }
         Some(w) => {
-            check_origin(&mut err, &w.origin);
+            if check_origin(&mut err, &w.origin)
+                && let Err(e) =
+                    crate::web::webauthn::relying_party(&w.origin, &crate::web::rp_id(&w.origin))
+            {
+                err.add("web.origin", e);
+            }
             for (i, p) in w.passkeys.iter().enumerate() {
-                for (k, v) in [
-                    ("name", &p.name),
-                    ("credential_id", &p.credential_id),
-                    ("public_key", &p.public_key),
-                ] {
-                    if v.trim().is_empty() {
-                        err.add(format!("web.passkeys[{i}].{k}"), "must not be empty");
-                    }
+                if p.name.trim().is_empty() {
+                    err.add(format!("web.passkeys[{i}].name"), "must not be empty");
                 }
-                if crate::web::webauthn::unb64(&p.credential_id).is_err() {
-                    err.add(format!("web.passkeys[{i}].credential_id"), "not base64url");
-                }
-                if let Err(e) = crate::web::webauthn::unb64(&p.public_key)
-                    .and_then(|k| crate::web::webauthn::cose_key(&k))
-                {
-                    err.add(format!("web.passkeys[{i}].public_key"), e);
+                if let Err(e) = crate::web::webauthn::decode_passkey(&p.passkey) {
+                    err.add(format!("web.passkeys[{i}].passkey"), e);
                 }
             }
             Web {
@@ -679,12 +674,14 @@ fn check_name(err: &mut Errors, key: &str, name: &str) {
     }
 }
 
-fn check_origin(err: &mut Errors, origin: &str) {
+/// True if the origin is well-formed (errors are added otherwise).
+fn check_origin(err: &mut Errors, origin: &str) -> bool {
+    let before = err.0.len();
     let rest = if let Some(r) = origin.strip_prefix("https://") {
         r
     } else if let Some(r) = origin.strip_prefix("http://") {
         let host = r.split([':', '/']).next().unwrap_or("");
-        if host != "localhost" && host != "127.0.0.1" {
+        if host != "localhost" {
             err.add(
                 "web.origin",
                 "must be https:// (WebAuthn needs it), or http://localhost",
@@ -693,11 +690,12 @@ fn check_origin(err: &mut Errors, origin: &str) {
         r
     } else {
         err.add("web.origin", "must start with https://");
-        return;
+        return false;
     };
     if rest.is_empty() || rest.contains('/') {
         err.add("web.origin", "must be scheme://host[:port] with no path");
     }
+    err.0.len() == before
 }
 
 fn check_cron(err: &mut Errors, key: impl fmt::Display, expr: &str) {

@@ -113,25 +113,28 @@ async fn register(d: &Arc<Daemon>, auth: &Authenticator) -> String {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let o = json(&r);
-    assert_eq!(o["rpId"], RP);
-    let (cd, att) = auth.create(RP, ORIGIN, o["challenge"].as_str().unwrap());
+    assert_eq!(o["publicKey"]["rp"]["id"], RP);
+    let (cd, att) = auth.create(RP, ORIGIN, o["publicKey"]["challenge"].as_str().unwrap());
+    let credential = serde_json::json!({
+        "id": b64(&auth.id), "rawId": b64(&auth.id), "type": "public-key",
+        "response": {"clientDataJSON": b64(&cd), "attestationObject": b64(&att)},
+    });
     let r = send(
         d,
         post_json(
             "/setup/verify",
             Some(ORIGIN),
             None,
-            serde_json::json!({"token": t, "name": "yubikey <5c>", "clientDataJSON": b64(&cd), "attestationObject": b64(&att)}),
+            serde_json::json!({"token": t, "name": "yubikey <5c>", "ceremony": o["ceremony"], "credential": credential}),
         ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let snippet = json(&r)["snippet"].as_str().unwrap().to_string();
     assert!(
-        snippet.starts_with("[[web.passkeys]]\nname          = \"yubikey 5c\""),
+        snippet.starts_with("[[web.passkeys]]\nname    = \"yubikey 5c\"\npasskey = \""),
         "{snippet}"
     );
-    assert!(snippet.contains(&b64(&auth.id)));
     d.set_config(config::parse(&cfg_text(&snippet)).unwrap());
     snippet
 }
@@ -147,10 +150,13 @@ async fn login(d: &Arc<Daemon>, auth: &mut Authenticator) -> Result<String, Stri
         return Err(r.body);
     }
     let o = json(&r);
-    let (cd, ad, sig) = auth.get(RP, ORIGIN, o["challenge"].as_str().unwrap());
+    let (cd, ad, sig) = auth.get(RP, ORIGIN, o["publicKey"]["challenge"].as_str().unwrap());
     let body = serde_json::json!({
-        "id": b64(&auth.id), "clientDataJSON": b64(&cd),
-        "authenticatorData": b64(&ad), "signature": b64(&sig),
+        "ceremony": o["ceremony"],
+        "credential": {
+            "id": b64(&auth.id), "rawId": b64(&auth.id), "type": "public-key",
+            "response": {"clientDataJSON": b64(&cd), "authenticatorData": b64(&ad), "signature": b64(&sig)},
+        },
     });
     let r = send(
         d,
@@ -346,12 +352,17 @@ async fn setup_register_login_and_use() {
 
     // a passkey that isn't in the config can't log in
     let mut stranger = Authenticator::new();
-    assert!(
-        login(&d, &mut stranger)
-            .await
-            .unwrap_err()
-            .contains("unknown passkey")
-    );
+    let e = login(&d, &mut stranger).await.unwrap_err();
+    assert!(e.contains("login refused"), "{e}");
+
+    // nor can a clone of a known one (its counter doesn't grow)
+    let mut clone = Authenticator {
+        count: auth.count - 1,
+        ..auth.clone()
+    };
+    let e = login(&d, &mut clone).await.unwrap_err();
+    assert!(e.contains("counter went backwards"), "{e}");
+    assert!(login(&d, &mut auth).await.is_ok());
 }
 
 #[tokio::test]
