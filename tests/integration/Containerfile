@@ -1,0 +1,31 @@
+# Test image for all three roles: server (runs borg-cube, bind-mounted in),
+# client (sshd + borg + socat) and offsite (sshd + borg, stands in for
+# rsync.net). Build context: the repo root.
+FROM docker.io/library/alpine:3.22
+
+RUN apk add --no-cache bash borgbackup openssh-client openssh-server socat tini \
+ && rm -f /etc/ssh/ssh_host_* \
+ && adduser -D -s /bin/sh me \
+ && adduser -D -s /bin/sh borg \
+ && sed -i -e 's/^me:!/me:*/' -e 's/^borg:!/borg:*/' /etc/shadow
+
+# Client sshd as PLAN.md asks: keys only, -R forwarding only. OpenSSH 10
+# refuses -R unix-socket forwards when AllowTcpForwarding is "no".
+RUN printf '%s\n' \
+      'PasswordAuthentication no' \
+      'KbdInteractiveAuthentication no' \
+      'PermitRootLogin no' \
+      'AllowTcpForwarding remote' \
+      'AllowStreamLocalForwarding yes' \
+      'X11Forwarding no' \
+      'AllowAgentForwarding no' \
+      > /etc/ssh/sshd_config
+
+# A borg that uploads slowly, so cancel and shutdown can catch it mid-run.
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ "$1" = create ]; then shift; exec borg create --upload-ratelimit 2000 "$@"; fi' \
+      'exec borg "$@"' > /usr/local/bin/slowborg && chmod 755 /usr/local/bin/slowborg
+
+COPY tests/integration/watch.sh /test/watch.sh
+
+CMD ["sh", "-c", "ssh-keygen -A >/dev/null && exec /usr/sbin/sshd -D -e"]
