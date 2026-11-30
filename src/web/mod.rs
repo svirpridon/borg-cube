@@ -15,7 +15,11 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -58,28 +62,9 @@ pub struct WebState {
 
 fn new_setup() -> Setup {
     Setup {
-        token: webauthn::b64(&webauthn::random::<32>()),
+        token: URL_SAFE_NO_PAD.encode(webauthn::random::<32>()),
         issued: now(),
     }
-}
-
-/// The RP ID: the origin's host, without scheme or port.
-pub fn rp_id(origin: &str) -> String {
-    let rest = origin.split_once("://").map(|(_, r)| r).unwrap_or(origin);
-    let host = rest.split('/').next().unwrap_or("");
-    match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or("").to_string(),
-        None => host.split(':').next().unwrap_or("").to_string(),
-    }
-}
-
-/// Compare without an early exit on the first differing byte.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
 }
 
 impl WebState {
@@ -136,17 +121,16 @@ impl WebState {
 
     fn setup_token_ok(&self, cfg: &Config, token: &str) -> bool {
         cfg.web.passkeys.is_empty()
-            && self
-                .setup
-                .lock()
-                .expect("lock")
-                .as_ref()
-                .is_some_and(|s| now() <= s.issued + SETUP_TTL && same(&s.token, token))
+            && self.setup.lock().expect("lock").as_ref().is_some_and(|s| {
+                // Constant time: a timing leak mustn't reveal the token.
+                now() <= s.issued + SETUP_TTL
+                    && bool::from(s.token.as_bytes().ct_eq(token.as_bytes()))
+            })
     }
 
     /// Hold a ceremony's state (the challenge) for its verify request.
     fn begin(&self, p: Pending) -> String {
-        let id = webauthn::b64(&webauthn::random::<16>());
+        let id = URL_SAFE_NO_PAD.encode(webauthn::random::<16>());
         let mut m = self.ceremonies.lock().expect("lock");
         let t = now();
         m.retain(|_, (_, exp)| *exp > t);
@@ -232,7 +216,7 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn session_hash(token: &str) -> String {
-    webauthn::b64(&webauthn::sha256(token.as_bytes()))
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
 pub(crate) fn logged_in(d: &Daemon, headers: &HeaderMap) -> bool {
@@ -317,8 +301,7 @@ fn bad(msg: impl Into<String>) -> Response {
 }
 
 fn relying_party(cfg: &Config) -> Result<Webauthn, String> {
-    let origin = cfg.web.origin.trim_end_matches('/');
-    webauthn::relying_party(origin, &rp_id(origin))
+    webauthn::relying_party(cfg.web.origin.trim_end_matches('/'))
 }
 
 /// The configured passkeys (the config validation decoded them already).
@@ -450,14 +433,14 @@ async fn login_verify(State(d): State<Arc<Daemon>>, Json(b): Json<LoginBody>) ->
             .ok_or("unknown passkey")?;
         // webauthn-rs checks the counter against the config's copy, which
         // never changes; the one that counts is in SQLite.
-        let id = webauthn::b64(r.cred_id());
+        let id = URL_SAFE_NO_PAD.encode(r.cred_id());
         webauthn::check_counter(d.db.passkey_counter(&id)?, r.counter())?;
         d.db.set_passkey_counter(&id, r.counter())?;
         Ok::<_, String>(name)
     })();
     match result {
         Ok(name) => {
-            let token = webauthn::b64(&webauthn::random::<32>());
+            let token = URL_SAFE_NO_PAD.encode(webauthn::random::<32>());
             if let Err(e) = d.db.session_create(&session_hash(&token), now()) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
             }
@@ -520,15 +503,9 @@ fn opt(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.trim().to_string())
 }
 
+/// Escape for a query string.
 pub(crate) fn percent(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 /// A UI button: the same `Request` the CLI would send.

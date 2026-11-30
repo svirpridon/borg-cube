@@ -7,8 +7,15 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
-use super::webauthn::{b64, soft::Authenticator};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use super::webauthn::soft::Authenticator;
 use super::*;
+
+fn b64(data: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(data)
+}
 use crate::config;
 use crate::daemon::Daemon;
 use crate::db::Db;
@@ -289,7 +296,7 @@ async fn setup_register_login_and_use() {
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let loc = r.headers[header::LOCATION].to_str().unwrap();
-    assert!(loc.starts_with("/?err=no%20host"), "{loc}");
+    assert!(loc.starts_with("/?err=no+host"), "{loc}");
     // …but not cross-origin, and not without a session
     let r = send(
         &d,
@@ -384,11 +391,4 @@ async fn setup_token_expires() {
     assert!(r.body.contains("msg setup-url"));
     // `msg setup-url` then issues a fresh one
     assert_ne!(token(&d), t);
-}
-
-#[test]
-fn rp_ids() {
-    assert_eq!(rp_id("https://backup.example.com"), "backup.example.com");
-    assert_eq!(rp_id("http://localhost:8484"), "localhost");
-    assert_eq!(rp_id("https://[::1]:8443/"), "::1");
 }

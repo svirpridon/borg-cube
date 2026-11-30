@@ -744,9 +744,12 @@ reload` or SIGHUP also reloads it.
     previous and next fire time; brings in `chrono`, whose `Local` follows
     the container's `TZ`)
   - unix permissions and signals: `nix`
-  - passkeys: `p256`, `ed25519-dalek`, `sha2` (pure Rust; see "Auth")
-  - randomness: `/dev/urandom` read directly (setup token, session IDs,
-    challenges); no crate
+  - passkeys: `webauthn-rs` (pure Rust; see "Auth"); `sha2` for session
+    hashes
+  - small helpers come from crates already in the tree rather than our
+    own code: `shlex` (shell quoting), `base64`, `getrandom`, `subtle`
+    (constant-time compare), `form_urlencoded`, and `url` via
+    `webauthn-rs`
 
   Keep this list short; justify any addition. In use after M5: tokio,
   serde, serde_json, toml (1.x), clap, tracing, tracing-subscriber,
@@ -1294,5 +1297,8 @@ Made:
     refuses a mismatch.
 41. Secrets are used where podman mounts them; the SSH key is mounted with
     `mode=0400` instead of being copied to a private file.
+42. Small helpers (shell quoting, base64url, randomness, constant-time
+    compare, URL parsing and escaping) use crates, preferring ones already
+    in the dependency tree, instead of hand-written code.
 
 Still open: none.

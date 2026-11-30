@@ -540,6 +540,7 @@ mod de {
     use std::time::Duration;
 
     use serde::de::{Deserialize, Deserializer, Error};
+    use webauthn_rs::prelude::Url;
 
     use super::{Remote, RepoLocation};
 
@@ -646,22 +647,19 @@ mod de {
 
     pub fn origin<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         read(d, |o: String| {
-            let rest = if let Some(r) = o.strip_prefix("https://") {
-                r
-            } else if let Some(r) = o.strip_prefix("http://") {
-                require(
-                    r.split([':', '/']).next() == Some("localhost"),
-                    "must be https:// (WebAuthn needs it), or http://localhost",
-                )?;
-                r
-            } else {
-                return Err("must start with https://".into());
-            };
+            let url = Url::parse(&o).map_err(|e| format!("{o:?}: {e}"))?;
+            match (url.scheme(), url.host_str()) {
+                ("https", _) | ("http", Some("localhost")) => {}
+                ("http", _) => {
+                    return Err("must be https:// (WebAuthn needs it), or http://localhost".into());
+                }
+                _ => return Err("must start with https://".into()),
+            }
             require(
-                !rest.is_empty() && !rest.contains('/'),
+                url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
                 "must be scheme://host[:port] with no path",
             )?;
-            crate::web::webauthn::relying_party(&o, &crate::web::rp_id(&o))?;
+            crate::web::webauthn::relying_party(o.trim_end_matches('/'))?;
             Ok(o)
         })
     }
