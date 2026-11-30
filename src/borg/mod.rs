@@ -26,6 +26,22 @@ pub use v2::V2;
 /// something outside borg-cube using the repo.
 pub const LOCK_WAIT_SECS: u32 = 120;
 
+fn lock_wait() -> Vec<String> {
+    argv!["--lock-wait", LOCK_WAIT_SECS]
+}
+
+/// The passphrase variable (the same for every borg version).
+pub const PASSPHRASE_ENV: &str = "BORG_PASSPHRASE";
+
+/// Environment that keeps borg from ever prompting (on the client its
+/// stdin would be the rest of the bootstrap script).
+pub const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "no"),
+    ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "no"),
+    ("BORG_CHECK_I_KNOW_WHAT_I_AM_DOING", "NO"),
+    ("BORG_DELETE_I_KNOW_WHAT_I_AM_DOING", "NO"),
+];
+
 /// What a `create` needs, independent of borg version.
 pub struct CreateSpec<'a> {
     pub host: &'a str,
@@ -68,10 +84,6 @@ pub trait BorgBackend: Send + Sync {
     /// Arguments after the binary for `serve`, restricted to one repo.
     fn serve_args(&self, repo_path: &str, append_only: bool) -> Vec<String>;
 
-    /// Extra environment for the serve process (borg 2 takes its
-    /// permissions from the environment).
-    fn serve_env(&self, append_only: bool) -> Vec<(&'static str, &'static str)>;
-
     /// The repo URL the client uses. The host part is a dummy (the relay
     /// ignores it); the path must match `serve --restrict-to-repository`,
     /// and must be the same on every run, or borg sees a relocated repo.
@@ -100,13 +112,6 @@ pub trait BorgBackend: Send + Sync {
         None
     }
 
-    /// Environment that keeps borg from ever prompting (on the client its
-    /// stdin would be the rest of the bootstrap script).
-    fn non_interactive_env(&self) -> Vec<(&'static str, &'static str)>;
-
-    /// Name of the passphrase variable.
-    fn passphrase_env(&self) -> &'static str;
-
     /// Arguments after `borg_command` for a `create`.
     fn create_args(&self, spec: &CreateSpec) -> Vec<String>;
 
@@ -122,13 +127,23 @@ pub trait BorgBackend: Send + Sync {
     fn init_args(&self) -> Vec<String>;
     /// Prune one host's archives.
     fn prune_args(&self, host: &str, keep: &Retention) -> Vec<String>;
-    fn compact_args(&self) -> Vec<String>;
-    fn check_args(&self) -> Vec<String>;
+    fn compact_args(&self) -> Vec<String> {
+        let mut a = argv!["compact", "--log-json"];
+        a.extend(lock_wait());
+        a
+    }
+    fn check_args(&self) -> Vec<String> {
+        let mut a = argv!["check", "--log-json"];
+        a.extend(lock_wait());
+        a
+    }
     /// Cheap archive list: ids, names, times.
     fn list_args(&self) -> Vec<String>;
     /// Archive list with stats (slow: reads every archive's metadata).
     fn info_args(&self) -> Vec<String>;
-    fn break_lock_args(&self) -> Vec<String>;
+    fn break_lock_args(&self) -> Vec<String> {
+        argv!["break-lock"]
+    }
 
     fn parse_list(&self, stdout: &str) -> Result<Vec<ArchiveInfo>, String>;
     fn parse_info(&self, stdout: &str) -> Result<Vec<ArchiveInfo>, String>;
@@ -149,23 +164,15 @@ pub trait BorgBackend: Send + Sync {
     fn outcome(&self, exit_code: Option<i32>) -> RunStatus;
 }
 
-pub fn backend(repo: &Repo) -> Result<Box<dyn BorgBackend>, String> {
-    backend_for(repo.borg_version).map_err(|e| format!("repo {}: {e}", repo.name))
-}
-
-pub fn backend_for(version: u8) -> Result<Box<dyn BorgBackend>, String> {
-    match version {
-        1 => Ok(Box::new(V1)),
-        2 => Ok(Box::new(V2)),
-        v => Err(format!("unknown borg version {v}")),
-    }
+/// The backend for the repo's borg version (the config allows 1 and 2).
+pub fn backend(repo: &Repo) -> &'static dyn BorgBackend {
+    if repo.borg_version == 2 { &V2 } else { &V1 }
 }
 
 /// The repo URL the *server's* borg uses: the local path, or ssh to the
 /// repo host in the version's URL syntax.
 pub fn server_repo_url(repo: &Repo) -> String {
-    let b = backend_for(repo.borg_version).unwrap_or_else(|_| Box::new(V1));
-    url_for(b.as_ref(), repo)
+    url_for(backend(repo), repo)
 }
 
 /// `repo`'s URL as `b`'s borg writes it (for migrate, borg 2 names a
@@ -223,7 +230,7 @@ pub fn server_env(
 ) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = vec![
         ("BORG_REPO".into(), server_repo_url(repo)),
-        (backend.passphrase_env().into(), passphrase.into()),
+        (PASSPHRASE_ENV.into(), passphrase.into()),
         // borg's cache, security dir (nonces, known repo locations) and
         // config live on the state volume, so they survive restarts.
         (
@@ -231,16 +238,11 @@ pub fn server_env(
             paths::state_dir().join("borg").display().to_string(),
         ),
     ];
-    for (k, v) in backend.non_interactive_env() {
-        env.push((k.into(), v.into()));
+    for (k, v) in NON_INTERACTIVE_ENV {
+        env.push((k.to_string(), v.to_string()));
     }
     if let RepoLocation::Remote(r) = &repo.location {
-        let t = ssh::Target {
-            user: r.user.clone(),
-            host: r.host.clone(),
-            port: r.port,
-            alias: crate::hostkeys::repo_alias(&repo.name),
-        };
+        let t = ssh::Target::repo(repo, r);
         let mut rsh = vec!["ssh".to_string()];
         if backend.rsh_includes_port() {
             rsh.extend(ssh::base_args(&t));

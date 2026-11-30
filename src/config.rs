@@ -387,6 +387,14 @@ fn located(e: &str, inherited: &HashSet<String>) -> String {
 }
 
 impl Config {
+    /// The hosts that back up into `repo`.
+    pub fn hosts_using(&self, repo: &str) -> Vec<String> {
+        (self.hosts.values())
+            .filter(|h| h.repos.iter().any(|r| r == repo))
+            .map(|h| h.name.clone())
+            .collect()
+    }
+
     /// What depends on the table keys or on other values.
     fn finish(&mut self) {
         for (name, r) in &mut self.repos {

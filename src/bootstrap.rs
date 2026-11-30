@@ -3,6 +3,7 @@
 //! the passphrase only appears inside the script text, in an `export`
 //! (a shell builtin), and reaches borg through its environment.
 
+use crate::borg::{NON_INTERACTIVE_ENV, PASSPHRASE_ENV};
 use crate::shell::{join, quote};
 
 /// Client-side dirs older than this are leftovers from a job that died
@@ -59,18 +60,11 @@ pub fn parse_preflight(stdout: &str) -> Preflight {
     p
 }
 
-/// The relay borg runs as its ssh: it connects borg to the job socket.
-fn relay_body(sock: &str) -> String {
-    format!("exec socat - {}", quote(&format!("UNIX-CONNECT:{sock}")))
-}
-
 pub struct Job<'a> {
     /// The private dir from preflight (`/tmp/borg-cube.XXXXXX`).
     pub dir: &'a str,
-    pub passphrase_env: &'a str,
     pub passphrase: &'a str,
     pub repo_url: &'a str,
-    pub env: &'a [(&'a str, &'a str)],
     /// Shell lines run before borg (built by borg-cube, already quoted).
     pub pre: &'a [String],
     /// Full argv: `borg_command` followed by the borg arguments.
@@ -90,17 +84,20 @@ pub fn job_script(j: &Job) -> String {
         "cat > {} <<'BORG_CUBE_RELAY'\n#!/bin/sh\n",
         quote(&relay)
     ));
-    s.push_str(&relay_body(&sock));
+    // The relay connects borg to the job socket.
+    s.push_str(&format!(
+        "exec socat - {}",
+        quote(&format!("UNIX-CONNECT:{sock}"))
+    ));
     s.push_str("\nBORG_CUBE_RELAY\n");
     s.push_str(&format!("chmod 700 {}\n", quote(&relay)));
     s.push_str(&format!(
-        "export {}={}\n",
-        j.passphrase_env,
+        "export {PASSPHRASE_ENV}={}\n",
         quote(j.passphrase)
     ));
     s.push_str(&format!("export BORG_RSH={}\n", quote(&relay)));
     s.push_str(&format!("export BORG_REPO={}\n", quote(j.repo_url)));
-    for (k, v) in j.env {
+    for (k, v) in NON_INTERACTIVE_ENV {
         s.push_str(&format!("export {k}={}\n", quote(v)));
     }
     for l in j.pre {
@@ -121,10 +118,8 @@ mod tests {
     fn job(argv: &[String]) -> String {
         job_script(&Job {
             dir: "/tmp/borg-cube.AbC123",
-            passphrase_env: "BORG_PASSPHRASE",
             passphrase: PASS,
             repo_url: "ssh://borg-cube/srv/borg/laptop",
-            env: &[("BORG_RELOCATED_REPO_ACCESS_IS_OK", "no")],
             pre: &[],
             argv,
         })
@@ -171,10 +166,8 @@ mod tests {
         ];
         let s = job_script(&Job {
             dir: &d,
-            passphrase_env: "BORG_PASSPHRASE",
             passphrase: PASS,
             repo_url: "ssh://borg-cube/./borg/laptop",
-            env: &[],
             pre: &["echo pre-ran".into()],
             argv: &argv,
         });

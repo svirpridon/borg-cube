@@ -13,7 +13,10 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked && cp target/release/borg-cube /borg-cube
+# The git commit, so the CLI and the daemon can tell builds apart (CI sets it).
+ARG GIT_SHA=
+RUN BORG_CUBE_GIT_SHA="$GIT_SHA" cargo build --release --locked \
+ && cp target/release/borg-cube /borg-cube
 
 # 2. borg 2 in a venv on the same Python as the final image (the official
 #    standalone binaries are built for glibc). Pinned beta. On Python 3.14

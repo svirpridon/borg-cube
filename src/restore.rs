@@ -7,10 +7,10 @@ use std::sync::Arc;
 use crate::borg::{self, ArchiveRef};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, fmt_time, now};
-use crate::ipc::{ArchiveInfo, RunStatus};
-use crate::job::{Finished, Stop};
+use crate::ipc::ArchiveInfo;
+use crate::job::{Finished, JobError, Stop};
 use crate::shell::quote;
-use crate::ssh::Master;
+use crate::ssh::{Master, Target};
 use crate::{bootstrap, maint, mount, paths, runner, secrets};
 
 /// Validate and queue a restore; returns the run id.
@@ -50,205 +50,166 @@ pub fn start(
     let (run, cancel) = d.start_run(host, repo, "restore")?;
     let dd = d.clone();
     let id = run.clone();
+    let restore = Restore {
+        host: h,
+        repo: r,
+        archive: a,
+        paths,
+        to,
+    };
     d.clone().spawn_task(async move {
         let mut stop = Stop::new(cancel, dd.shutdown_signal());
-        let f = job(&dd, &h, &r, &a, &paths, to, &id, &mut stop).await;
+        let f = restore.job(&dd, &id, &mut stop).await;
         dd.finish(&id, f);
     });
     Ok(run)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn job(
-    d: &Arc<Daemon>,
-    host: &Host,
-    repo: &Repo,
-    archive: &ArchiveInfo,
-    paths_in: &[String],
+/// One restore, as asked for.
+struct Restore {
+    host: Host,
+    repo: Repo,
+    archive: ArchiveInfo,
+    /// Paths inside the archive, without the leading slash (empty: all).
+    paths: Vec<String>,
+    /// The destination on the client (None: a new dir under the home).
     to: Option<String>,
-    run: &str,
-    stop: &mut Stop,
-) -> Finished {
-    let what = format!("restore {run} on {}", host.name);
-    let _guard = match d.locks.try_acquire(&repo.name, &what) {
-        Ok(g) => g,
-        Err(holder) => {
-            d.log(
-                run,
-                format!("waiting for repo {} (busy: {holder})", repo.name),
-            );
-            match stop.or_stop(d.locks.acquire(&repo.name, &what)).await {
-                Ok(g) => g,
-                Err(r) => return Finished::stopped(r),
-            }
-        }
-    };
-    d.mark_running(run);
-    let ctl = paths::runtime_dir().join(format!("ctl-{}-restore-{}", host.name, repo.name));
-    let m = match stop.or_stop(Master::open(runner::target(host), ctl)).await {
-        Ok(Ok(m)) => m,
-        Ok(Err(e)) => return Finished::failed(e),
-        Err(r) => return Finished::stopped(r),
-    };
-    let mut undo = runner::Undo::default();
-    let result = steps(
-        d, &m, host, repo, archive, paths_in, to, run, stop, &mut undo,
-    )
-    .await;
-    let touched = undo.forward.is_some();
-    runner::teardown(d, &m, run, undo).await;
-    m.close().await;
-    if touched
-        && stop.now().is_none()
-        && let Ok(b) = borg::backend(repo)
-        && let Ok(Err(e)) = maint::reconcile(d, repo, b.as_ref(), Some(&what), run, stop).await
-    {
-        d.log(run, format!("tamper check: {e}"));
-    }
-    result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn steps(
-    d: &Arc<Daemon>,
-    m: &Master,
-    host: &Host,
-    repo: &Repo,
-    archive: &ArchiveInfo,
-    paths_in: &[String],
-    to: Option<String>,
-    run: &str,
-    stop: &mut Stop,
-    undo: &mut runner::Undo,
-) -> Finished {
-    let backend = match borg::backend(repo) {
-        Ok(b) => b,
-        Err(e) => return Finished::failed(e),
-    };
-    let t = match runner::open_tunnel(
-        d,
-        m,
-        host,
-        &host.borg_command,
-        repo,
-        backend.as_ref(),
-        run,
-        stop,
-        undo,
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(f) => return f,
-    };
-    let dest = match to {
-        Some(t) => t,
-        None => format!(
-            "{}/borg-cube-restore/{}-{}",
-            t.preflight.home.trim_end_matches('/'),
-            repo.name,
-            fmt_time(now()).replace(':', "-")
-        ),
-    };
-    if !dest.starts_with('/') {
-        return Finished::failed("cannot tell the client's home directory; give --to");
-    }
-    let passphrase = match secrets::passphrase(&repo.name) {
-        Ok(p) => p,
-        Err(e) => return Finished::failed(e),
-    };
-    let mut argv = host.borg_command.clone();
-    argv.extend(backend.extract_args(
-        &ArchiveRef {
-            name: &archive.name,
-            id: &archive.id,
-        },
-        paths_in,
-    ));
-    let q = quote(&dest);
-    // Never overwrite: the destination must be new or empty.
-    let pre = vec![
-        format!(
-            "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then echo \"borg-cube: {} is not empty\" >&2; exit 3; fi",
-            dest.replace('"', "")
-        ),
-        format!("mkdir -p -- {q}"),
-        format!("cd -- {q}"),
-    ];
-    let env = backend.non_interactive_env();
-    let script = bootstrap::job_script(&bootstrap::Job {
-        dir: &t.dir,
-        passphrase_env: backend.passphrase_env(),
-        passphrase: &passphrase,
-        repo_url: &t.url,
-        env: &env,
-        pre: &pre,
-        argv: &argv,
-    });
-    drop(passphrase);
-    d.log(
-        run,
-        format!(
-            "borg extract {}::{}{} -> {}:{dest}",
-            repo.name,
-            archive.name,
-            if paths_in.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", paths_in.join(" "))
-            },
-            host.name
-        ),
-    );
-    let mut job = match runner::spawn_job(d, m, run, repo, script).await {
-        Ok(j) => j,
-        Err(f) => return f,
-    };
-    let reason = tokio::select! {
-        _ = job.child.wait() => None,
-        r = stop.stopped() => Some(r),
-    };
-    if let Some(r) = reason {
-        runner::interrupt(d, m, run, &mut job, r.text()).await;
-    }
-    let (code, _, last_error) = job.finish().await;
-    if let Some(r) = reason {
-        return Finished {
-            exit_code: code,
-            ..Finished::stopped(r)
+impl Restore {
+    async fn job(&self, d: &Arc<Daemon>, run: &str, stop: &mut Stop) -> Finished {
+        let (host, repo) = (&self.host, &self.repo);
+        let what = format!("restore {run} on {}", host.name);
+        let _guard = match d.lock_repo(&repo.name, &what, run, stop).await {
+            Ok(g) => g,
+            Err(r) => return Finished::stopped(r),
         };
-    }
-    if code == Some(255) || code.is_none() {
-        return Finished {
-            status: RunStatus::Interrupted,
-            exit_code: code,
-            error: Some("connection to the client was lost".into()),
-            archive: None,
+        d.mark_running(run);
+        let ctl = paths::runtime_dir().join(format!("ctl-{}-restore-{}", host.name, repo.name));
+        let m = match stop.run(Master::open(Target::host(host), ctl)).await {
+            Ok(m) => m,
+            Err(e) => return e.into(),
         };
-    }
-    if code == Some(3) {
-        return Finished {
-            exit_code: code,
-            ..Finished::failed(format!("{dest} on {} is not empty", host.name))
-        };
-    }
-    let status = backend.outcome(code);
-    if status.is_success() {
-        d.log(run, format!("restored into {}:{dest}", host.name));
-        Finished {
-            status,
-            exit_code: code,
-            error: None,
-            archive: None,
+        let mut undo = runner::Undo::default();
+        let result = self.steps(d, &m, run, stop, &mut undo).await;
+        let touched = undo.forward.is_some();
+        runner::teardown(d, &m, run, undo).await;
+        m.close().await;
+        if touched
+            && stop.now().is_none()
+            && let Err(JobError::Failed(e)) =
+                maint::reconcile(d, repo, Some(&what), run, stop).await
+        {
+            d.log(run, format!("tamper check: {e}"));
         }
-    } else {
-        Finished {
-            exit_code: code,
-            ..Finished::failed(format!(
-                "borg extract failed (exit {}){}",
-                code.map(|c| c.to_string()).unwrap_or("signal".into()),
-                last_error.map(|e| format!(": {e}")).unwrap_or_default()
-            ))
+        result
+    }
+
+    async fn steps(
+        &self,
+        d: &Arc<Daemon>,
+        m: &Master,
+        run: &str,
+        stop: &mut Stop,
+        undo: &mut runner::Undo,
+    ) -> Finished {
+        let (host, repo, archive, paths_in) = (&self.host, &self.repo, &self.archive, &self.paths);
+        let backend = borg::backend(repo);
+        let t = match runner::open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return e.into(),
+        };
+        let dest = match &self.to {
+            Some(t) => t.clone(),
+            None => format!(
+                "{}/borg-cube-restore/{}-{}",
+                t.preflight.home.trim_end_matches('/'),
+                repo.name,
+                fmt_time(now()).replace(':', "-")
+            ),
+        };
+        if !dest.starts_with('/') {
+            return Finished::failed("cannot tell the client's home directory; give --to");
+        }
+        let passphrase = match secrets::passphrase(&repo.name) {
+            Ok(p) => p,
+            Err(e) => return Finished::failed(e),
+        };
+        let mut argv = host.borg_command.clone();
+        argv.extend(backend.extract_args(
+            &ArchiveRef {
+                name: &archive.name,
+                id: &archive.id,
+            },
+            paths_in,
+        ));
+        let q = quote(&dest);
+        // Never overwrite: the destination must be new or empty.
+        let pre = vec![
+            format!(
+                "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then echo \"borg-cube: {} is not empty\" >&2; exit 3; fi",
+                dest.replace('"', "")
+            ),
+            format!("mkdir -p -- {q}"),
+            format!("cd -- {q}"),
+        ];
+        let script = bootstrap::job_script(&bootstrap::Job {
+            dir: &t.dir,
+            passphrase: &passphrase,
+            repo_url: &t.url,
+            pre: &pre,
+            argv: &argv,
+        });
+        drop(passphrase);
+        d.log(
+            run,
+            format!(
+                "borg extract {}::{}{} -> {}:{dest}",
+                repo.name,
+                archive.name,
+                if paths_in.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", paths_in.join(" "))
+                },
+                host.name
+            ),
+        );
+        let job = match runner::spawn_job(d, m, run, repo, script).await {
+            Ok(j) => j,
+            Err(f) => return f,
+        };
+        let ended = runner::wait_job(d, m, run, job, stop).await;
+        if let Some(f) = ended.cut_short() {
+            return f;
+        }
+        let (code, last_error) = (ended.code, ended.last_error);
+        if code == Some(3) {
+            return Finished {
+                exit_code: code,
+                ..Finished::failed(format!("{dest} on {} is not empty", host.name))
+            };
+        }
+        let status = backend.outcome(code);
+        if status.is_success() {
+            d.log(run, format!("restored into {}:{dest}", host.name));
+            Finished {
+                status,
+                exit_code: code,
+                error: None,
+                archive: None,
+            }
+        } else {
+            Finished {
+                exit_code: code,
+                ..Finished::failed(format!(
+                    "borg extract failed (exit {}){}",
+                    code.map(|c| c.to_string()).unwrap_or("signal".into()),
+                    last_error.map(|e| format!(": {e}")).unwrap_or_default()
+                ))
+            }
         }
     }
 }

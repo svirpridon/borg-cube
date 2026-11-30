@@ -1,13 +1,18 @@
-//! The only contract between the CLI, the web UI and the daemon
-//! (PLAN.md "Protocol"). One line of JSON in, one line of JSON out, wrapped
-//! as `{"Ok": …}` or `{"Err": "…"}`. `EventStream` keeps the connection
-//! open and sends one `Event` per line.
-//!
-//! Compatibility rules: never rename fields or variants, never remove
-//! non-optional fields; new optional fields may appear, so clients must
-//! ignore unknown fields (serde's default).
+//! The messages between the CLI, the web UI and the daemon (PLAN.md
+//! "Protocol"). One line of JSON in (an `Envelope`), one line of JSON out,
+//! wrapped as `{"Ok": …}` or `{"Err": "…"}`. `EventStream` keeps the
+//! connection open and sends one `Event` per line. The CLI and the daemon
+//! are always the same build (the CLI runs in the daemon's container), so
+//! there are no compatibility rules; the daemon refuses another build.
 
 use serde::{Deserialize, Serialize};
+
+/// What the CLI sends: its build, then the request.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Envelope {
+    pub build: String,
+    pub request: Request,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Request {
@@ -59,7 +64,6 @@ pub enum Request {
     Mount {
         host: String,
         /// None: the host's first repo.
-        #[serde(default)]
         repo: Option<String>,
         archive: Option<String>,
         /// A duration like "2h"; None means the host's `mount_max`.
@@ -69,13 +73,11 @@ pub enum Request {
     Unmount {
         host: String,
         /// None: the host's first repo.
-        #[serde(default)]
         repo: Option<String>,
     },
     Extend {
         host: String,
         /// None: the host's first repo.
-        #[serde(default)]
         repo: Option<String>,
         #[serde(rename = "for")]
         duration: Option<String>,
@@ -86,12 +88,9 @@ pub enum Request {
     Restore {
         host: String,
         /// None: the host's first repo.
-        #[serde(default)]
         repo: Option<String>,
         archive: String,
-        #[serde(default)]
         paths: Vec<String>,
-        #[serde(default)]
         to: Option<String>,
     },
     /// Copy the borg 1 repo named by this borg 2 repo's `migrate_from`
@@ -150,13 +149,10 @@ pub struct Status {
     pub shutting_down: bool,
     pub config_error: Option<String>,
     pub hosts: Vec<HostStatus>,
-    #[serde(default)]
     pub repos: Vec<RepoStatus>,
     pub running: Vec<RunInfo>,
-    #[serde(default)]
     pub mounts: Vec<MountInfo>,
     /// True while no passkey is configured (the web UI is in setup mode).
-    #[serde(default)]
     pub setup_mode: bool,
 }
 
@@ -165,10 +161,8 @@ pub struct HostStatus {
     pub name: String,
     pub targets: Vec<TargetStatus>,
     /// Unix seconds of the next reachability probe while due.
-    #[serde(default)]
     pub next_probe: Option<u64>,
     /// The last probe's error, while the host is unreachable.
-    #[serde(default)]
     pub unreachable: Option<String>,
 }
 
@@ -178,15 +172,11 @@ pub struct TargetStatus {
     /// Unix seconds.
     pub last_success: Option<u64>,
     pub running: Option<String>,
-    #[serde(default)]
     pub last_attempt: Option<u64>,
-    #[serde(default)]
     pub last_error: Option<String>,
     /// True when the schedule has fired since the last success.
-    #[serde(default)]
     pub due: bool,
     /// The schedule's next fire time.
-    #[serde(default)]
     pub next_due: Option<u64>,
 }
 
@@ -354,24 +344,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&ok).unwrap(), r#"{"Ok":"Handled"}"#);
         let err: Reply = Err("nope".into());
         assert_eq!(serde_json::to_string(&err).unwrap(), r#"{"Err":"nope"}"#);
-    }
-
-    #[test]
-    fn unknown_fields_are_ignored() {
-        // A newer daemon may add fields; an older CLI must still parse.
-        let line = r#"{"Ok":{"Version":{"version":"9.9.9","build":"x"}}}"#;
-        let reply: Reply = serde_json::from_str(line).unwrap();
-        assert!(matches!(reply, Ok(Response::Version { .. })));
-    }
-
-    #[test]
-    fn status_from_an_older_daemon_parses() {
-        // M1's Status had no repos, mounts or setup_mode.
-        let line = r#"{"version":"0.1.0","shutting_down":false,"config_error":null,
-            "hosts":[{"name":"h","targets":[{"repo":"r","last_success":null,"running":null}]}],
-            "running":[]}"#;
-        let s: Status = serde_json::from_str(line).unwrap();
-        assert!(s.repos.is_empty() && !s.hosts[0].targets[0].due);
     }
 
     #[test]

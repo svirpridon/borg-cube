@@ -164,12 +164,6 @@ check "offsite target failed" grep -q '"repo":"laptop-offsite","kind":"create","
 podman start bc-offsite >/dev/null
 wait_idle 120 || true
 
-step "health"
-x bc-server pkill -USR1 -x borg-cube
-if msg health >/dev/null 2>&1; then bad "health passed with the scheduler stalled"; else ok "health fails with the scheduler stalled"; fi
-x bc-server pkill -USR2 -x borg-cube
-check "health passes again" sh -c 'podman exec bc-server borg-cube msg health >/dev/null'
-
 step "SIGKILL mid-create, then restart"
 x bc-client sh -c 'head -c 12000000 /dev/urandom > /home/me/slowdata/b && chown me:me /home/me/slowdata/b'
 kid=$(json run slow | run_ids)

@@ -84,6 +84,52 @@ impl Stop {
             r = self.stopped() => Err(r),
         }
     }
+
+    /// `or_stop` for a step that can fail.
+    pub async fn run<T>(
+        &mut self,
+        fut: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, JobError> {
+        Ok(self.or_stop(fut).await??)
+    }
+}
+
+/// Why a step of a job didn't produce its result: it failed, or the job
+/// was told to stop. `?` converts both, and a job's result is made from it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobError {
+    Failed(String),
+    Stopped(Reason),
+}
+
+impl From<String> for JobError {
+    fn from(e: String) -> Self {
+        JobError::Failed(e)
+    }
+}
+
+impl From<Reason> for JobError {
+    fn from(r: Reason) -> Self {
+        JobError::Stopped(r)
+    }
+}
+
+impl From<JobError> for Finished {
+    fn from(e: JobError) -> Self {
+        match e {
+            JobError::Failed(e) => Finished::failed(e),
+            JobError::Stopped(r) => Finished::stopped(r),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobError::Failed(e) => f.write_str(e),
+            JobError::Stopped(r) => f.write_str(r.text()),
+        }
+    }
 }
 
 /// The result of one job.

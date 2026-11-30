@@ -37,7 +37,7 @@ web() { x bc-server curl -s -o /dev/null -w '%{http_code}' "$@"; }
 json() { msg "$@" --json; }
 
 step "setup mode"
-check "health ok (web listener bound)" sh -c 'podman exec bc-server borg-cube msg health >/dev/null'
+check "health ok" sh -c 'podman exec bc-server borg-cube msg health >/dev/null'
 logged=$(podman logs bc-server 2>&1 | grep -o "SETUP: open $origin/setup#[A-Za-z0-9_-]*" | head -1)
 check "the setup URL is in the log" test -n "$logged"
 token=${logged##*#}
