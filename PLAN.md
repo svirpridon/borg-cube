@@ -844,8 +844,8 @@ and in a Quadlet `.container` unit `PodmanArgs=--stop-timeout=60` plus
 `HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 CMD ["borg-cube", "msg", "health"]`
 - `msg health` asks the daemon over the control socket (no curl in the
   image, and it works in setup mode). Healthy means the daemon answers,
-  the scheduler loop has ticked in the last 2 minutes, and SQLite accepts
-  a write. (A web listener that can't bind stops the daemon at startup.)
+  the scheduler isn't more than 2 minutes late for the wake-up it
+  planned, and SQLite accepts a write. (A web listener that can't bind stops the daemon at startup.)
 - It checks liveness only. An unreachable host, a failed backup or a frozen
   repo don't make the container unhealthy, because restarting it wouldn't
   fix them; they show in `status` and the UI.
@@ -986,7 +986,10 @@ stale lock cleared, next backup works). Notes from building them:
 - Hooks: `pre_hook` runs over the master before the session's creates; if
   it fails, no target runs (each is marked failed). `post_hook` runs after
   them; its failure is only logged.
-- A failed target is retried after `probe_every`, not on the next tick.
+- A failed target is retried after `probe_every`, not at once.
+- The scheduler has no fixed tick: it sleeps until the next cron fire or
+  due probe (at most an hour), and a config reload or the end of a probe
+  or session wakes it early.
 - `schedule = "manual"` means never due; the host is backed up only by
   `msg run`. The integration tests use it to keep the scheduler out of
   their way.

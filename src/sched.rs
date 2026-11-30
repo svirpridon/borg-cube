@@ -16,8 +16,9 @@ use crate::daemon::{Daemon, now};
 use crate::maint::Op;
 use crate::ssh::{self, Target};
 
-/// How often the scheduler looks at what's due.
-pub const TICK: Duration = Duration::from_secs(15);
+/// The longest the scheduler sleeps, even with nothing coming up (a
+/// backstop: everything that matters either has a time or wakes it).
+const MAX_SLEEP: u64 = 3600;
 /// After a Wake-on-LAN packet, how long to keep probing.
 const WAKE_WAIT: Duration = Duration::from_secs(120);
 
@@ -64,41 +65,50 @@ pub fn check_due(schedule: &str, now: u64, last_check: Option<u64>, first_seen: 
     prev_fire(schedule, now).is_some_and(|f| f > last_check.unwrap_or(first_seen))
 }
 
-/// The scheduler loop; returns at shutdown.
+/// The scheduler loop: start what's due, then sleep until the next thing
+/// that will be (a cron fire, a probe), or until woken (a config reload, a
+/// probe or session ending). Returns at shutdown.
 pub async fn run(d: Arc<Daemon>) {
     let mut shutdown = d.shutdown_signal();
     loop {
-        d.sched_tick.store(now(), Ordering::SeqCst);
-        tick(&d);
+        let next = tick(&d);
+        d.sched_next.store(next, Ordering::SeqCst);
+        let sleep = Duration::from_secs(next.saturating_sub(now()).max(1));
         tokio::select! {
-            _ = tokio::time::sleep(TICK) => {}
+            _ = tokio::time::sleep(sleep) => {}
             _ = d.sched_wake.notified() => {}
             _ = shutdown.changed() => return,
         }
     }
 }
 
-fn tick(d: &Arc<Daemon>) {
+/// Start what's due; returns when something next will be.
+fn tick(d: &Arc<Daemon>) -> u64 {
     let cfg = d.config();
     let now = now();
+    let mut next = now + MAX_SLEEP;
+    let mut at = |t: Option<u64>| {
+        if let Some(t) = t.filter(|t| *t > now) {
+            next = next.min(t);
+        }
+    };
     let targets = d.db.target_states().unwrap_or_default();
     for host in cfg.hosts.values() {
-        let due: Vec<String> = host
-            .repos
-            .iter()
-            .filter(|r| {
-                let last = targets
-                    .get(&(host.name.clone(), (*r).clone()))
-                    .and_then(|t| t.last_success);
-                target_due(host.schedule_for(r), now, last)
-            })
-            .cloned()
-            .collect();
+        let mut due = Vec::new();
+        for r in &host.repos {
+            let last = (targets.get(&(host.name.clone(), r.clone()))).and_then(|t| t.last_success);
+            if target_due(host.schedule_for(r), now, last) {
+                due.push(r.clone());
+            } else {
+                at(next_fire(host.schedule_for(r), now));
+            }
+        }
         if due.is_empty() {
             d.host_not_due(&host.name);
             continue;
         }
-        if !d.claim_probe(&host.name, now) {
+        if let Err(when) = d.claim_probe(&host.name, now) {
+            at(when);
             continue;
         }
         debug!(host = %host.name, ?due, "due; probing");
@@ -122,10 +132,11 @@ fn tick(d: &Arc<Daemon>) {
         let Ok(st) = d.db.repo_state(&repo.name, now) else {
             continue;
         };
-        if st.frozen.is_some()
-            || !check_due(&repo.check_schedule, now, st.last_check, st.first_seen)
-            || d.has_live_job("check", &repo.name)
-        {
+        if !check_due(&repo.check_schedule, now, st.last_check, st.first_seen) {
+            at(next_fire(&repo.check_schedule, now));
+            continue;
+        }
+        if st.frozen.is_some() || d.has_live_job("check", &repo.name) {
             continue;
         }
         info!(repo = %repo.name, "check due");
@@ -133,6 +144,7 @@ fn tick(d: &Arc<Daemon>) {
             warn!(repo = %repo.name, "check not started: {e}");
         }
     }
+    next
 }
 
 async fn probe_with_wake(host: &Host) -> Result<(), String> {
@@ -195,6 +207,35 @@ fn wake(w: &WakeOnLan) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleeps_until_the_next_fire() {
+        let cfg = crate::config::parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[repos.r]
+check_schedule = "manual"
+[hosts.h]
+repos    = ["r"]
+ssh      = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+sources  = ["/home"]
+schedule = "0 3 * * *"
+"#,
+        )
+        .unwrap();
+        let d = Daemon::new(cfg, crate::db::Db::memory());
+        let t = now();
+        // Backed up just now: not due, so the next 03:00 is the next event.
+        d.db.record_attempt("h", "r", t, true, None).unwrap();
+        let next = tick(&d);
+        assert_eq!(
+            Some(next),
+            next_fire("0 3 * * *", t)
+                .filter(|f| *f < t + MAX_SLEEP)
+                .or(Some(t + MAX_SLEEP))
+        );
+    }
 
     // Tests run with TZ unset or whatever the machine has; use UTC
     // instants and schedules where the zone can't matter (every N minutes).
