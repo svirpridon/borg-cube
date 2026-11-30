@@ -124,7 +124,7 @@ it (see "Several repos per host").
    - local repo, borg 1: `borg serve --restrict-to-repository <path> [--append-only]`
    - local repo, borg 2: `borg2 serve --restrict-to-repository <path>`, plus
      whatever borg 2 offers in place of append-only (see "Borg 1 vs 2").
-   - **remote repo:** `ssh -i $RUNTIME/ssh-key -o UserKnownHostsFile=$RUNTIME/known_hosts
+   - **remote repo:** `ssh -i /run/secrets/borg-cube-ssh-key -o UserKnownHostsFile=$RUNTIME/known_hosts
      -o HostKeyAlias=borg-cube.repo.<name> -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=15 user@repohost <borg_path> serve
      --restrict-to-repository <path> [--append-only]`. The daemon builds this
      command, so the client can't change the restriction or drop
@@ -461,8 +461,13 @@ Secrets are podman secrets, mounted as files (podman's default
 
 ```sh
 podman secret create borg-cube-passphrase-laptop ./laptop.pass
-podman run --secret borg-cube-passphrase-laptop --secret borg-cube-ssh-key …
+podman run --secret borg-cube-passphrase-laptop --secret borg-cube-ssh-key,mode=0400 …
 ```
+
+- **Used where they are mounted, never copied.** The SSH key needs
+  `mode=0400` (podman mounts secrets 0444 by default, and ssh refuses a
+  private key others can read); the daemon refuses to start with a
+  readable one and says how to mount it.
 
 - **Files, not env vars.** An env var on the daemon is inherited by every
   process it starts (`ssh`, `borg serve`, hooks) unless each spawn scrubs
@@ -1287,5 +1292,7 @@ Made:
 40. No IPC compatibility rules: the CLI and the daemon are the same binary
     in one container. Requests carry the build (git commit) and the daemon
     refuses a mismatch.
+41. Secrets are used where podman mounts them; the SSH key is mounted with
+    `mode=0400` instead of being copied to a private file.
 
 Still open: none.

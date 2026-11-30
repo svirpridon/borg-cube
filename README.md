@@ -66,7 +66,7 @@ for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
      --restart unless-stopped -p 127.0.0.1:8484:8484 -e TZ=Europe/Berlin \
      -v ./etc:/etc/borg-cube:ro -v borg-cube-state:/var/lib/borg-cube \
      -v ./repos:/srv/borg --tmpfs /run/borg-cube:mode=0700 \
-     --secret borg-cube-ssh-key --secret borg-cube-passphrase-laptop \
+     --secret borg-cube-ssh-key,mode=0400 --secret borg-cube-passphrase-laptop \
      ghcr.io/svirpridon/borg-cube:latest
    ```
    Keep the fixed `--hostname` and the 60 s stop timeout: running backups

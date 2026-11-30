@@ -24,7 +24,8 @@ Volume=%h/borg-cube/etc:/etc/borg-cube:ro,Z
 Volume=borg-cube-state:/var/lib/borg-cube
 Volume=%h/borg-cube/repos:/srv/borg:Z
 Tmpfs=/run/borg-cube:rw,mode=0700
-Secret=borg-cube-ssh-key
+# ssh refuses a key others can read; secrets are mounted 0444 by default.
+Secret=borg-cube-ssh-key,mode=0400
 Secret=borg-cube-passphrase-laptop
 Secret=borg-cube-passphrase-laptop-offsite
 Secret=borg-cube-passphrase-desktop

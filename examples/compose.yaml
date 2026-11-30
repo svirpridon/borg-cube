@@ -28,7 +28,7 @@ volumes:
 
 secrets:
   borg-cube-ssh-key:
-    file: ./secrets/id_ed25519
+    file: ./secrets/id_ed25519      # mounted as is: keep it mode 0600 (ssh refuses more)
   borg-cube-passphrase-laptop:
     file: ./secrets/laptop.pass
   borg-cube-passphrase-laptop-offsite:

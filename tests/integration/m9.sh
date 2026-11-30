@@ -60,7 +60,7 @@ count() { grep -o "$1" | wc -l; }
 borg2_ids() { # repo -> archive ids, sorted (borg 2's --short prints ids)
   local r=$1 url env
   if [[ $r == off2 ]]; then
-    env="BORG_RSH='ssh -F /dev/null -i /run/borg-cube/ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.off2 -o BatchMode=yes' BORG_REMOTE_PATH=borg2"
+    env="BORG_RSH='ssh -F /dev/null -i /run/secrets/borg-cube-ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.off2 -o BatchMode=yes' BORG_REMOTE_PATH=borg2"
     url=ssh://borg@offsite//home/borg/repos/laptop2
   else
     env=""; url=/srv/borg/$r
