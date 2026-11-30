@@ -184,8 +184,8 @@ impl Daemon {
                                 .unwrap_or_default();
                             TargetStatus {
                                 repo: repo.clone(),
-                                due: sched::target_due(&h.schedule, now, ts.last_success),
-                                next_due: sched::next_fire(&h.schedule, now),
+                                due: sched::target_due(h.schedule_for(repo), now, ts.last_success),
+                                next_due: sched::next_fire(h.schedule_for(repo), now),
                                 last_success: ts.last_success,
                                 last_attempt: ts.last_attempt,
                                 last_error: ts.last_error,
@@ -557,6 +557,14 @@ impl Daemon {
                 repo,
                 duration,
             } => mount::extend(self, &host, &repo, duration.as_deref()).map(Response::Mounted),
+            Request::Restore {
+                host,
+                repo,
+                archive,
+                paths,
+                to,
+            } => crate::restore::start(self, &host, &repo, &archive, paths, to)
+                .map(|run| Response::Started { runs: vec![run] }),
             Request::Migrate { from, to } => {
                 let cfg = self.config();
                 let (Some(f), Some(t)) = (cfg.repos.get(&from), cfg.repos.get(&to)) else {

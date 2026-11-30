@@ -98,6 +98,8 @@ struct RawHost {
     pre_hook: Option<Vec<String>>,
     post_hook: Option<Vec<String>>,
     wake_on_lan: Option<WakeOnLan>,
+    #[serde(default)]
+    schedules: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +247,15 @@ pub struct Host {
     pub pre_hook: Vec<String>,
     pub post_hook: Vec<String>,
     pub wake_on_lan: Option<WakeOnLan>,
+    /// Per-target schedules: repo -> cron, overriding `schedule`.
+    pub schedules: BTreeMap<String, String>,
+}
+
+impl Host {
+    /// The schedule of one target (host, repo).
+    pub fn schedule_for(&self, repo: &str) -> &str {
+        self.schedules.get(repo).unwrap_or(&self.schedule)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -516,6 +527,15 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_SCHEDULE.into()),
         };
+        for (repo, cron) in &h.schedules {
+            if !h.repos.contains(repo) {
+                err.add(
+                    format!("{key}.schedules.{repo}"),
+                    "is not one of the host's repos",
+                );
+            }
+            check_cron(&mut err, format!("{key}.schedules.{repo}"), cron);
+        }
         let probe_every = duration(
             &mut err,
             format!("{key}.probe_every"),
@@ -598,6 +618,7 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                     .or_else(|| d.post_hook.clone())
                     .unwrap_or_default(),
                 wake_on_lan: h.wake_on_lan,
+                schedules: h.schedules,
             },
         );
     }
@@ -881,6 +902,46 @@ sources = ["/home"]
         .unwrap_err()
         .to_string();
         assert!(e.contains("mixes borg 1 and borg 2"), "{e}");
+    }
+
+    #[test]
+    fn per_target_schedules() {
+        let c = parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[repos.a]
+[repos.b]
+[hosts.h]
+repos     = ["a", "b"]
+ssh       = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+sources   = ["/home"]
+schedules = { b = "0 3 * * *" }
+"#,
+        )
+        .unwrap();
+        let h = &c.hosts["h"];
+        assert_eq!(h.schedule_for("a"), "0 * * * *");
+        assert_eq!(h.schedule_for("b"), "0 3 * * *");
+
+        let e = parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[repos.a]
+[hosts.h]
+repos     = ["a"]
+ssh       = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+sources   = ["/home"]
+schedules = { z = "bad" }
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("hosts.h.schedules.z: is not one of the host's repos"),
+            "{e}"
+        );
     }
 
     #[test]

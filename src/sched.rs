@@ -93,7 +93,7 @@ fn tick(d: &Arc<Daemon>) {
                 let last = targets
                     .get(&(host.name.clone(), (*r).clone()))
                     .and_then(|t| t.last_success);
-                target_due(&host.schedule, now, last)
+                target_due(host.schedule_for(r), now, last)
             })
             .cloned()
             .collect();

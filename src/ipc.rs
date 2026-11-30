@@ -75,6 +75,17 @@ pub enum Request {
         duration: Option<String>,
     },
     SetupUrl,
+    /// Extract an archive (or some paths of it) on the client, into `to`
+    /// (absolute; default `<home>/borg-cube-restore/<repo>-<time>`).
+    Restore {
+        host: String,
+        repo: String,
+        archive: String,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        to: Option<String>,
+    },
     /// Copy a borg 1 repo's archives into a borg 2 repo (created if needed).
     Migrate {
         from: String,

@@ -122,6 +122,21 @@ enum MsgCmd {
         #[command(flatten)]
         wait: Wait,
     },
+    /// Restore an archive (or some paths of it) onto the client, into a new
+    /// directory (default `<home>/borg-cube-restore/<repo>-<time>`).
+    Restore {
+        host: String,
+        repo: String,
+        /// Archive name, id, or unique id prefix.
+        archive: String,
+        /// Paths inside the archive (default: everything).
+        paths: Vec<String>,
+        /// Absolute directory on the client; must be empty or missing.
+        #[arg(long)]
+        to: Option<String>,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Copy a borg 1 repo's archives into a borg 2 repo (`borg2 transfer`),
     /// creating it from the old repo's key material if needed.
     Migrate {
@@ -263,6 +278,23 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         MsgCmd::Reindex { repo, wait } => (Request::Reindex { repo: repo.clone() }, wait.wait),
         MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: r(repo) }, wait.wait),
         MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: r(repo) }, wait.wait),
+        MsgCmd::Restore {
+            host,
+            repo,
+            archive,
+            paths,
+            to,
+            wait,
+        } => (
+            Request::Restore {
+                host: host.clone(),
+                repo: r(repo),
+                archive: archive.clone(),
+                paths: paths.clone(),
+                to: to.clone(),
+            },
+            wait.wait,
+        ),
         MsgCmd::Migrate { from, to, wait } => (
             Request::Migrate {
                 from: from.clone(),

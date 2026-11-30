@@ -113,6 +113,10 @@ pub trait BorgBackend: Send + Sync {
     /// Arguments after `mount_command` for a foreground `mount`.
     fn mount_args(&self, spec: &MountSpec) -> Vec<String>;
 
+    /// Arguments after `borg_command` to extract an archive (or some of its
+    /// paths, as stored: without a leading `/`) into the current directory.
+    fn extract_args(&self, archive: &ArchiveRef, paths: &[String]) -> Vec<String>;
+
     // ---- server side: the repo comes from BORG_REPO (see `server_env`)
 
     fn init_args(&self) -> Vec<String>;

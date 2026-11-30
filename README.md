@@ -170,6 +170,7 @@ borg-cube msg log <run> -f             # follow a run's log
 borg-cube msg archives laptop
 borg-cube msg mount laptop laptop      # whole repo; or add an archive name
 borg-cube msg unmount laptop laptop
+borg-cube msg restore laptop laptop <archive> /home/me/docs   # into ~/borg-cube-restore/…
 borg-cube msg check laptop --wait
 borg-cube msg event-stream             # everything as it happens
 ```
@@ -199,6 +200,7 @@ tests/integration/m6.sh           # web UI: setup, passkey, login, actions, live
 tests/integration/m7.sh           # client mounts in all three login modes
 tests/integration/m8.sh           # the release image, run as above
 tests/integration/m9.sh           # borg 2 (builds a borg 2 test image once)
+tests/integration/m10.sh          # per-target schedules, restore
 ```
 
 The integration tests build the static binary in `rust:alpine` and run a

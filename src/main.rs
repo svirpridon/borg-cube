@@ -16,6 +16,7 @@ mod locks;
 mod maint;
 mod mount;
 mod paths;
+mod restore;
 mod runner;
 mod sched;
 mod secrets;
