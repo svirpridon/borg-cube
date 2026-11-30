@@ -1,155 +1,78 @@
-//! The TOML config (PLAN.md "Configuration"): parsing, defaults
-//! inheritance and strict validation. Only what varies between installs is
-//! here; paths are fixed (see `paths`).
+//! The TOML config (PLAN.md "Configuration"). The file deserializes
+//! straight into these types: `[defaults]` is merged into each host and
+//! repo table first, fallbacks are `#[serde(default)]`, and each value is
+//! checked as it is read (`de`). What spans several values (names, repo
+//! references, borg versions, …) is checked afterwards, reporting every
+//! problem at once. Only what varies between installs is here; paths are
+//! fixed (see `paths`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::paths;
 
-// ---------------------------------------------------------------- raw TOML
+// ---------------------------------------------------------------- types
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawConfig {
-    #[serde(default)]
-    exclude: Vec<String>,
-    web: Option<RawWeb>,
-    #[serde(default)]
-    defaults: RawDefaults,
-    #[serde(default)]
-    repos: BTreeMap<String, RawRepo>,
-    #[serde(default)]
-    hosts: BTreeMap<String, RawHost>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawWeb {
-    origin: String,
-    #[serde(default)]
-    passkeys: Vec<Passkey>,
-}
-
-/// Every key that `[defaults]` may set, for hosts and for repos.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDefaults {
-    // host keys
-    schedule: Option<String>,
-    probe_every: Option<String>,
-    borg_command: Option<Vec<String>>,
-    mount_command: Option<Vec<String>>,
-    mount_max: Option<String>,
-    pre_hook: Option<Vec<String>>,
-    post_hook: Option<Vec<String>>,
-    // repo keys
-    borg_version: Option<u8>,
-    append_only: Option<bool>,
-    compression: Option<String>,
-    retention: Option<Retention>,
-    check_schedule: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRepo {
-    remote: Option<RawRemote>,
-    borg_version: Option<u8>,
-    append_only: Option<bool>,
-    compression: Option<String>,
-    retention: Option<Retention>,
-    check_schedule: Option<String>,
-    migrate_from: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRemote {
-    user: String,
-    host: String,
-    port: Option<u16>,
-    path: String,
-    borg_path: Option<String>,
-    host_key: Option<HostKeys>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawHost {
-    #[serde(default)]
-    repos: Vec<String>,
-    ssh: RawSsh,
-    #[serde(default)]
-    sources: Vec<String>,
-    exclude: Option<Vec<String>>,
-    schedule: Option<String>,
-    probe_every: Option<String>,
-    borg_command: Option<Vec<String>>,
-    mount_command: Option<Vec<String>>,
-    mount_point: Option<String>,
-    mount_max: Option<String>,
-    pre_hook: Option<Vec<String>>,
-    post_hook: Option<Vec<String>>,
-    wake_on_lan: Option<WakeOnLan>,
-    #[serde(default)]
-    schedules: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSsh {
-    user: String,
-    host: String,
-    port: Option<u16>,
-    host_key: Option<HostKeys>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum HostKeys {
-    One(String),
-    Many(Vec<String>),
-}
-
-// ---------------------------------------------------------------- resolved
-
-#[derive(Debug, Clone, Serialize)]
 pub struct Config {
+    /// Global excludes; also prepended to each host's (see `finish`).
+    #[serde(default, deserialize_with = "de::patterns")]
     pub exclude: Vec<String>,
     pub web: Web,
+    #[serde(default)]
     pub repos: BTreeMap<String, Repo>,
+    #[serde(default)]
     pub hosts: BTreeMap<String, Host>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Web {
+    #[serde(deserialize_with = "de::origin")]
     pub origin: String,
+    #[serde(default)]
     pub passkeys: Vec<Passkey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Passkey {
+    #[serde(deserialize_with = "de::non_empty")]
     pub name: String,
     /// `webauthn-rs`'s serialized passkey, base64url (the setup page prints
     /// it).
+    #[serde(deserialize_with = "de::passkey")]
     pub passkey: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Repo {
+    /// The table's key (set by `finish`).
+    #[serde(skip_deserializing)]
     pub name: String,
+    /// Local (`/srv/borg/<name>`, set by `finish`) unless the TOML has
+    /// `remote = {…}`.
+    #[serde(
+        rename(deserialize = "remote"),
+        default = "RepoLocation::local",
+        deserialize_with = "de::remote"
+    )]
     pub location: RepoLocation,
+    #[serde(default = "one", deserialize_with = "de::borg_version")]
     pub borg_version: u8,
+    #[serde(default = "yes")]
     pub append_only: bool,
+    #[serde(default = "compression", deserialize_with = "de::non_empty")]
     pub compression: String,
+    #[serde(default)]
     pub retention: Retention,
+    #[serde(default = "check_schedule", deserialize_with = "de::cron")]
     pub check_schedule: String,
     /// A borg 2 repo that takes a borg 1 repo's archives (`msg migrate`):
     /// it's created from that repo's key material, never as a fresh repo.
@@ -163,14 +86,33 @@ pub enum RepoLocation {
     Remote(Remote),
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl RepoLocation {
+    fn local() -> RepoLocation {
+        RepoLocation::Local {
+            path: PathBuf::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Remote {
+    #[serde(deserialize_with = "de::non_empty")]
     pub user: String,
+    #[serde(deserialize_with = "de::non_empty")]
     pub host: String,
+    #[serde(default = "ssh_port")]
     pub port: u16,
     /// As the repo host sees it; relative paths are relative to the home.
+    #[serde(deserialize_with = "de::non_empty")]
     pub path: String,
+    #[serde(default = "borg")]
     pub borg_path: String,
+    #[serde(
+        rename(deserialize = "host_key"),
+        default,
+        deserialize_with = "de::host_keys"
+    )]
     pub host_keys: Vec<String>,
 }
 
@@ -185,6 +127,8 @@ impl Repo {
     }
 }
 
+/// A retention given in the TOML replaces the default as a whole: keys it
+/// leaves out keep nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Retention {
@@ -215,31 +159,55 @@ impl Default for Retention {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeOnLan {
+    #[serde(deserialize_with = "de::mac")]
     pub mac: String,
+    #[serde(deserialize_with = "de::broadcast")]
     pub broadcast: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Host {
+    /// The table's key (set by `finish`).
+    #[serde(skip_deserializing)]
     pub name: String,
+    #[serde(default)]
     pub repos: Vec<String>,
     pub ssh: Ssh,
+    #[serde(default, deserialize_with = "de::abs_paths")]
     pub sources: Vec<String>,
-    /// The global list followed by the host's own.
+    /// The global list followed by the host's own (see `finish`).
+    #[serde(default, deserialize_with = "de::patterns")]
     pub exclude: Vec<String>,
+    #[serde(default = "schedule", deserialize_with = "de::cron")]
     pub schedule: String,
-    #[serde(serialize_with = "ser_duration")]
+    #[serde(
+        default = "probe_every",
+        deserialize_with = "de::duration",
+        serialize_with = "ser_duration"
+    )]
     pub probe_every: Duration,
+    #[serde(default = "borg_command", deserialize_with = "de::command")]
     pub borg_command: Vec<String>,
+    /// Empty in the TOML means the same as `borg_command` (see `finish`).
+    #[serde(default, deserialize_with = "de::command")]
     pub mount_command: Vec<String>,
     /// None means `<home of ssh.user>/borg-cube`, resolved on the client.
+    #[serde(default, deserialize_with = "de::abs_path")]
     pub mount_point: Option<String>,
-    #[serde(serialize_with = "ser_duration")]
+    #[serde(
+        default = "mount_max",
+        deserialize_with = "de::duration",
+        serialize_with = "ser_duration"
+    )]
     pub mount_max: Duration,
+    #[serde(default)]
     pub pre_hook: Vec<String>,
+    #[serde(default)]
     pub post_hook: Vec<String>,
     pub wake_on_lan: Option<WakeOnLan>,
     /// Per-target schedules: repo -> cron, overriding `schedule`.
+    #[serde(default, deserialize_with = "de::cron_map")]
     pub schedules: BTreeMap<String, String>,
 }
 
@@ -250,12 +218,53 @@ impl Host {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ssh {
+    #[serde(deserialize_with = "de::non_empty")]
     pub user: String,
+    #[serde(deserialize_with = "de::non_empty")]
     pub host: String,
+    #[serde(default = "ssh_port")]
     pub port: u16,
+    #[serde(
+        rename(deserialize = "host_key"),
+        default,
+        deserialize_with = "de::host_keys"
+    )]
     pub host_keys: Vec<String>,
+}
+
+// Fallbacks for keys the TOML leaves out.
+fn one() -> u8 {
+    1
+}
+fn yes() -> bool {
+    true
+}
+fn ssh_port() -> u16 {
+    22
+}
+fn borg() -> String {
+    "borg".into()
+}
+fn borg_command() -> Vec<String> {
+    vec![borg()]
+}
+fn compression() -> String {
+    "zstd,6".into()
+}
+fn schedule() -> String {
+    "0 * * * *".into()
+}
+fn check_schedule() -> String {
+    "0 3 * * 0".into()
+}
+fn probe_every() -> Duration {
+    Duration::from_secs(15 * 60)
+}
+fn mount_max() -> Duration {
+    Duration::from_secs(4 * 3600)
 }
 
 fn ser_duration<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
@@ -271,13 +280,7 @@ pub struct ConfigError(pub Vec<String>);
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, e) in self.0.iter().enumerate() {
-            if i > 0 {
-                writeln!(f)?;
-            }
-            write!(f, "{e}")?;
-        }
-        Ok(())
+        f.write_str(&self.0.join("\n"))
     }
 }
 
@@ -292,498 +295,449 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 }
 
 pub fn parse(text: &str) -> Result<Config, ConfigError> {
-    let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError(vec![e.to_string()]))?;
-    resolve(raw)
-}
-
-const DEFAULT_SCHEDULE: &str = "0 * * * *";
-const DEFAULT_CHECK_SCHEDULE: &str = "0 3 * * 0";
-const DEFAULT_COMPRESSION: &str = "zstd,6";
-
-struct Errors(Vec<String>);
-
-impl Errors {
-    fn add(&mut self, key: impl fmt::Display, msg: impl fmt::Display) {
-        self.0.push(format!("{key}: {msg}"));
-    }
-}
-
-fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
-    let mut err = Errors(Vec::new());
-    let d = &raw.defaults;
-
-    let web = match raw.web {
-        None => {
-            err.add("web.origin", "required (the URL the browser uses)");
-            Web {
-                origin: String::new(),
-                passkeys: Vec::new(),
-            }
-        }
-        Some(w) => {
-            if check_origin(&mut err, &w.origin)
-                && let Err(e) =
-                    crate::web::webauthn::relying_party(&w.origin, &crate::web::rp_id(&w.origin))
-            {
-                err.add("web.origin", e);
-            }
-            for (i, p) in w.passkeys.iter().enumerate() {
-                if p.name.trim().is_empty() {
-                    err.add(format!("web.passkeys[{i}].name"), "must not be empty");
-                }
-                if let Err(e) = crate::web::webauthn::decode_passkey(&p.passkey) {
-                    err.add(format!("web.passkeys[{i}].passkey"), e);
-                }
-            }
-            Web {
-                origin: w.origin,
-                passkeys: w.passkeys,
-            }
-        }
-    };
-
-    for (i, x) in raw.exclude.iter().enumerate() {
-        check_exclude(&mut err, format!("exclude[{i}]"), x);
-    }
-
-    if let Some(s) = &d.schedule {
-        check_cron(&mut err, "defaults.schedule", s);
-    }
-    if let Some(s) = &d.check_schedule {
-        check_cron(&mut err, "defaults.check_schedule", s);
-    }
-    if let Some(c) = &d.borg_command {
-        check_command(&mut err, "defaults.borg_command", c);
-    }
-
-    let mut repos = BTreeMap::new();
-    for (name, r) in raw.repos {
-        let key = format!("repos.{name}");
-        check_name(&mut err, &key, &name);
-        let location = match r.remote {
-            None => RepoLocation::Local {
-                path: paths::repos_dir().join(&name),
-            },
-            Some(rem) => {
-                let k = format!("{key}.remote");
-                if rem.user.trim().is_empty() {
-                    err.add(format!("{k}.user"), "must not be empty");
-                }
-                if rem.host.trim().is_empty() {
-                    err.add(format!("{k}.host"), "must not be empty");
-                }
-                if rem.path.trim().is_empty() {
-                    err.add(format!("{k}.path"), "must not be empty");
-                }
-                let host_keys =
-                    host_keys(&mut err, &format!("{k}.host_key"), rem.host_key, &rem.host);
-                RepoLocation::Remote(Remote {
-                    user: rem.user,
-                    host: rem.host,
-                    port: rem.port.unwrap_or(22),
-                    path: rem.path,
-                    borg_path: rem.borg_path.unwrap_or_else(|| "borg".into()),
-                    host_keys,
-                })
-            }
-        };
-        let borg_version = r.borg_version.or(d.borg_version).unwrap_or(1);
-        if borg_version != 1 && borg_version != 2 {
-            err.add(format!("{key}.borg_version"), "must be 1 or 2");
-        }
-        let compression = r
-            .compression
-            .or_else(|| d.compression.clone())
-            .unwrap_or_else(|| DEFAULT_COMPRESSION.into());
-        if compression.trim().is_empty() {
-            err.add(format!("{key}.compression"), "must not be empty");
-        }
-        let check_schedule = match r.check_schedule {
-            Some(s) => {
-                check_cron(&mut err, format!("{key}.check_schedule"), &s);
-                s
-            }
-            None => d
-                .check_schedule
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CHECK_SCHEDULE.into()),
-        };
-        let retention = r.retention.or(d.retention).unwrap_or_default();
-        if retention
-            == (Retention {
-                hourly: 0,
-                daily: 0,
-                weekly: 0,
-                monthly: 0,
-                yearly: 0,
-            })
-        {
-            err.add(
-                format!("{key}.retention"),
-                "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly",
-            );
-        }
-        repos.insert(
-            name.clone(),
-            Repo {
-                name,
-                location,
-                borg_version,
-                append_only: r.append_only.or(d.append_only).unwrap_or(true),
-                compression,
-                retention,
-                check_schedule,
-                migrate_from: r.migrate_from,
-            },
-        );
-    }
-    for (name, r) in &repos {
-        let Some(from) = &r.migrate_from else {
-            continue;
-        };
-        let key = format!("repos.{name}.migrate_from");
-        if r.borg_version != 2 {
-            err.add(&key, "only a borg 2 repo can be migrated into");
-        }
-        match repos.get(from) {
-            None => err.add(&key, format!("{from:?} is not a repo in the config")),
-            Some(f) if f.borg_version != 1 => {
-                err.add(&key, format!("{from} must be a borg 1 repo"))
-            }
-            Some(f) => {
-                if matches!(f.location, RepoLocation::Remote(_))
-                    && matches!(r.location, RepoLocation::Remote(_))
-                {
-                    err.add(&key, "at most one of the two repos can be remote");
-                }
-            }
-        }
-    }
-
-    let mut hosts = BTreeMap::new();
-    for (name, h) in raw.hosts {
-        let key = format!("hosts.{name}");
-        check_name(&mut err, &key, &name);
-
-        if h.repos.is_empty() {
-            err.add(format!("{key}.repos"), "must list at least one repo");
-        }
-        for (i, r) in h.repos.iter().enumerate() {
-            if !repos.contains_key(r) {
-                err.add(format!("{key}.repos[{i}]"), format!("no repo named {r:?}"));
-            }
-            if h.repos[..i].contains(r) {
-                err.add(
-                    format!("{key}.repos[{i}]"),
-                    format!("{r:?} is listed twice"),
-                );
-            }
-        }
-        // One borg_command per host, so one borg major version per host.
-        let mut versions: Vec<u8> = h
-            .repos
-            .iter()
-            .filter_map(|r| repos.get(r).map(|r| r.borg_version))
-            .collect();
-        versions.sort();
-        versions.dedup();
-        if versions.len() > 1 {
-            err.add(
-                format!("{key}.repos"),
-                "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it into two hosts",
-            );
-        }
-
-        if h.ssh.user.trim().is_empty() {
-            err.add(format!("{key}.ssh.user"), "must not be empty");
-        }
-        if h.ssh.host.trim().is_empty() {
-            err.add(format!("{key}.ssh.host"), "must not be empty");
-        }
-        let host_keys = host_keys(
-            &mut err,
-            &format!("{key}.ssh.host_key"),
-            h.ssh.host_key,
-            &h.ssh.host,
-        );
-
-        if h.sources.is_empty() {
-            err.add(format!("{key}.sources"), "must list at least one path");
-        }
-        for (i, s) in h.sources.iter().enumerate() {
-            if !s.starts_with('/') {
-                err.add(format!("{key}.sources[{i}]"), "must be an absolute path");
-            }
-        }
-        let own_exclude = h.exclude.unwrap_or_default();
-        for (i, x) in own_exclude.iter().enumerate() {
-            check_exclude(&mut err, format!("{key}.exclude[{i}]"), x);
-        }
-        let exclude = raw
-            .exclude
-            .iter()
-            .chain(own_exclude.iter())
-            .cloned()
-            .collect();
-
-        let schedule = match h.schedule {
-            Some(s) => {
-                check_cron(&mut err, format!("{key}.schedule"), &s);
-                s
-            }
-            None => d
-                .schedule
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SCHEDULE.into()),
-        };
-        for (repo, cron) in &h.schedules {
-            if !h.repos.contains(repo) {
-                err.add(
-                    format!("{key}.schedules.{repo}"),
-                    "is not one of the host's repos",
-                );
-            }
-            check_cron(&mut err, format!("{key}.schedules.{repo}"), cron);
-        }
-        let probe_every = duration(
-            &mut err,
-            format!("{key}.probe_every"),
-            h.probe_every.or_else(|| d.probe_every.clone()),
-            "15m",
-        );
-        let mount_max = duration(
-            &mut err,
-            format!("{key}.mount_max"),
-            h.mount_max.or_else(|| d.mount_max.clone()),
-            "4h",
-        );
-
-        let borg_command = match h.borg_command {
-            Some(c) => {
-                check_command(&mut err, format!("{key}.borg_command"), &c);
-                c
-            }
-            None => d
-                .borg_command
-                .clone()
-                .unwrap_or_else(|| vec!["borg".into()]),
-        };
-        let mount_command = match h.mount_command.or_else(|| d.mount_command.clone()) {
-            Some(c) => {
-                check_command(&mut err, format!("{key}.mount_command"), &c);
-                c
-            }
-            None => borg_command.clone(),
-        };
-
-        if let Some(mp) = &h.mount_point
-            && !mp.starts_with('/')
-        {
-            err.add(format!("{key}.mount_point"), "must be an absolute path");
-        }
-        if let Some(w) = &h.wake_on_lan {
-            if !is_mac(&w.mac) {
-                err.add(
-                    format!("{key}.wake_on_lan.mac"),
-                    "must look like aa:bb:cc:dd:ee:ff",
-                );
-            }
-            let ok = w.broadcast.parse::<std::net::IpAddr>().is_ok()
-                || w.broadcast.parse::<std::net::SocketAddr>().is_ok();
-            if !ok {
-                err.add(
-                    format!("{key}.wake_on_lan.broadcast"),
-                    "must be an IP address (e.g. 192.168.1.255), optionally with :port",
-                );
-            }
-        }
-
-        hosts.insert(
-            name.clone(),
-            Host {
-                name,
-                repos: h.repos,
-                ssh: Ssh {
-                    user: h.ssh.user,
-                    host: h.ssh.host,
-                    port: h.ssh.port.unwrap_or(22),
-                    host_keys,
-                },
-                sources: h.sources,
-                exclude,
-                schedule,
-                probe_every,
-                borg_command,
-                mount_command,
-                mount_point: h.mount_point,
-                mount_max,
-                pre_hook: h
-                    .pre_hook
-                    .or_else(|| d.pre_hook.clone())
-                    .unwrap_or_default(),
-                post_hook: h
-                    .post_hook
-                    .or_else(|| d.post_hook.clone())
-                    .unwrap_or_default(),
-                wake_on_lan: h.wake_on_lan,
-                schedules: h.schedules,
-            },
-        );
-    }
-
-    if err.0.is_empty() {
-        Ok(Config {
-            exclude: raw.exclude,
-            web,
-            repos,
-            hosts,
-        })
+    let one = |e: String| ConfigError(vec![e]);
+    let mut table: toml::Table = toml::from_str(text).map_err(|e| one(e.to_string()))?;
+    let inherited = apply_defaults(&mut table).map_err(one)?;
+    let mut cfg: Config = table
+        .try_into()
+        .map_err(|e: toml::de::Error| one(located(&e.to_string(), &inherited)))?;
+    cfg.finish();
+    let problems = cfg.check();
+    if problems.is_empty() {
+        Ok(cfg)
     } else {
-        Err(ConfigError(err.0))
+        Err(ConfigError(problems))
     }
 }
 
-// ---------------------------------------------------------------- checks
-
-/// Host and repo names end up in secret names, file names and ssh aliases.
-fn check_name(err: &mut Errors, key: &str, name: &str) {
-    let ok = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !name.starts_with('-');
-    if !ok {
-        err.add(
-            key,
-            "name must match [a-z0-9-]+ (it names secrets and files)",
-        );
-    }
-}
-
-/// True if the origin is well-formed (errors are added otherwise).
-fn check_origin(err: &mut Errors, origin: &str) -> bool {
-    let before = err.0.len();
-    let rest = if let Some(r) = origin.strip_prefix("https://") {
-        r
-    } else if let Some(r) = origin.strip_prefix("http://") {
-        let host = r.split([':', '/']).next().unwrap_or("");
-        if host != "localhost" {
-            err.add(
-                "web.origin",
-                "must be https:// (WebAuthn needs it), or http://localhost",
-            );
-        }
-        r
-    } else {
-        err.add("web.origin", "must start with https://");
-        return false;
-    };
-    if rest.is_empty() || rest.contains('/') {
-        err.add("web.origin", "must be scheme://host[:port] with no path");
-    }
-    err.0.len() == before
-}
-
-fn check_cron(err: &mut Errors, key: impl fmt::Display, expr: &str) {
-    if expr == crate::sched::MANUAL {
-        return;
-    }
-    if expr.split_whitespace().count() != 5 {
-        err.add(
-            key,
-            format!("{expr:?}: needs 5 fields (minute hour day month weekday)"),
-        );
-        return;
-    }
-    if let Err(e) = croner::Cron::from_str(expr) {
-        err.add(key, format!("{expr:?}: {e}"));
-    }
-}
-
-fn check_command(err: &mut Errors, key: impl fmt::Display, cmd: &[String]) {
-    if cmd.is_empty() || cmd[0].trim().is_empty() {
-        err.add(key, "must not be empty");
-    }
-}
-
-fn check_exclude(err: &mut Errors, key: impl fmt::Display, pattern: &str) {
-    if pattern.trim().is_empty() {
-        err.add(key, "must not be empty");
-    }
-}
-
-fn duration(err: &mut Errors, key: String, value: Option<String>, default: &str) -> Duration {
-    let text = value.unwrap_or_else(|| default.into());
-    match humantime::parse_duration(&text) {
-        Ok(d) if !d.is_zero() => d,
-        Ok(_) => {
-            err.add(key, "must be longer than zero");
-            Duration::ZERO
-        }
-        Err(e) => {
-            err.add(key, format!("{text:?}: {e}"));
-            Duration::ZERO
-        }
-    }
-}
-
-fn is_mac(s: &str) -> bool {
-    let parts: Vec<&str> = s.split([':', '-']).collect();
-    parts.len() == 6
-        && parts
-            .iter()
-            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-const KEY_TYPES: &[&str] = &[
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
+/// The keys `[defaults]` may set, for hosts and for repos.
+const HOST_DEFAULTS: &[&str] = &[
+    "schedule",
+    "probe_every",
+    "borg_command",
+    "mount_command",
+    "mount_max",
+    "pre_hook",
+    "post_hook",
+];
+const REPO_DEFAULTS: &[&str] = &[
+    "borg_version",
+    "append_only",
+    "compression",
+    "retention",
+    "check_schedule",
 ];
 
-/// Normalise `host_key` to "type base64" lines (comments dropped).
-fn host_keys(err: &mut Errors, key: &str, value: Option<HostKeys>, hostname: &str) -> Vec<String> {
-    let lines = match value {
-        None => {
-            err.add(
-                key,
-                format!(
-                    "required; get it with `borg-cube keyscan {hostname}` and check the fingerprint"
-                ),
-            );
-            return Vec::new();
-        }
-        Some(HostKeys::One(s)) => vec![s],
-        Some(HostKeys::Many(v)) => v,
+/// Copy each `[defaults]` key into every host or repo table that doesn't
+/// set it (a table value replaces the default as a whole). Returns the
+/// copied keys' paths, so an error in one can name `[defaults]`.
+fn apply_defaults(table: &mut toml::Table) -> Result<HashSet<String>, String> {
+    let mut inherited = HashSet::new();
+    let Some(defaults) = table.remove("defaults") else {
+        return Ok(inherited);
     };
-    if lines.is_empty() {
-        err.add(key, "must list at least one key");
-    }
-    let mut out = Vec::new();
-    for line in lines {
-        let mut words = line.split_whitespace();
-        let (Some(kind), Some(blob)) = (words.next(), words.next()) else {
-            err.add(key, format!("{line:?}: expected \"<type> <base64>\""));
+    let toml::Value::Table(defaults) = defaults else {
+        return Err("defaults: must be a table".into());
+    };
+    for (key, value) in &defaults {
+        let section = if HOST_DEFAULTS.contains(&key.as_str()) {
+            "hosts"
+        } else if REPO_DEFAULTS.contains(&key.as_str()) {
+            "repos"
+        } else {
+            return Err(format!(
+                "defaults.{key}: not a setting [defaults] can hold (it takes: {}, {})",
+                HOST_DEFAULTS.join(", "),
+                REPO_DEFAULTS.join(", ")
+            ));
+        };
+        let Some(toml::Value::Table(items)) = table.get_mut(section) else {
             continue;
         };
-        if !KEY_TYPES.contains(&kind) {
-            err.add(key, format!("unknown key type {kind:?}"));
-            continue;
+        for (name, item) in items.iter_mut() {
+            if let toml::Value::Table(t) = item
+                && !t.contains_key(key)
+            {
+                t.insert(key.clone(), value.clone());
+                inherited.insert(format!("{section}.{name}.{key}"));
+            }
         }
-        if !blob
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-        {
-            err.add(key, format!("key for {kind} is not base64"));
-            continue;
-        }
-        out.push(format!("{kind} {blob}"));
     }
-    out
+    Ok(inherited)
+}
+
+/// toml reports "message\nin `a.b.c`"; borg-cube says "a.b.c: message",
+/// naming `[defaults]` for a value that came from there.
+fn located(e: &str, inherited: &HashSet<String>) -> String {
+    let Some((msg, path)) = e
+        .trim_end()
+        .rsplit_once("\nin `")
+        .and_then(|(m, p)| Some((m, p.strip_suffix('`')?)))
+    else {
+        return e.trim_end().to_string();
+    };
+    // A bad element of a list or map is reported at the list or map.
+    let key = path.split('[').next().unwrap_or(path);
+    if inherited.contains(key) {
+        let (table, field) = key.rsplit_once('.').unwrap_or(("", key));
+        format!("defaults.{field} (used by {table}): {msg}")
+    } else {
+        format!("{path}: {msg}")
+    }
+}
+
+impl Config {
+    /// What depends on the table keys or on other values.
+    fn finish(&mut self) {
+        for (name, r) in &mut self.repos {
+            r.name = name.clone();
+            if let RepoLocation::Local { path } = &mut r.location {
+                *path = paths::repos_dir().join(name);
+            }
+        }
+        for (name, h) in &mut self.hosts {
+            h.name = name.clone();
+            h.exclude = self.exclude.iter().chain(&h.exclude).cloned().collect();
+            if h.mount_command.is_empty() {
+                h.mount_command = h.borg_command.clone();
+            }
+        }
+    }
+
+    /// What spans several values; every problem, each as "key: message".
+    fn check(&self) -> Vec<String> {
+        let mut err = Vec::new();
+        let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
+
+        for (name, r) in &self.repos {
+            let key = format!("repos.{name}");
+            if let Some(e) = check_name(name) {
+                add(key.clone(), e);
+            }
+            if let RepoLocation::Remote(rem) = &r.location
+                && rem.host_keys.is_empty()
+            {
+                add(format!("{key}.remote.host_key"), keyscan_hint(&rem.host));
+            }
+            if r.retention.hourly
+                + r.retention.daily
+                + r.retention.weekly
+                + r.retention.monthly
+                + r.retention.yearly
+                == 0
+            {
+                add(
+                    format!("{key}.retention"),
+                    "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly"
+                        .into(),
+                );
+            }
+            if let Some(from) = &r.migrate_from {
+                let key = format!("{key}.migrate_from");
+                if r.borg_version != 2 {
+                    add(
+                        key.clone(),
+                        "only a borg 2 repo can be migrated into".into(),
+                    );
+                }
+                match self.repos.get(from) {
+                    None => add(key, format!("{from:?} is not a repo in the config")),
+                    Some(f) if f.borg_version != 1 => {
+                        add(key, format!("{from} must be a borg 1 repo"))
+                    }
+                    Some(f) => {
+                        if matches!(f.location, RepoLocation::Remote(_))
+                            && matches!(r.location, RepoLocation::Remote(_))
+                        {
+                            add(key, "at most one of the two repos can be remote".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, h) in &self.hosts {
+            let key = format!("hosts.{name}");
+            if let Some(e) = check_name(name) {
+                add(key.clone(), e);
+            }
+            if h.repos.is_empty() {
+                add(format!("{key}.repos"), "must list at least one repo".into());
+            }
+            for (i, r) in h.repos.iter().enumerate() {
+                if !self.repos.contains_key(r) {
+                    add(format!("{key}.repos[{i}]"), format!("no repo named {r:?}"));
+                }
+                if h.repos[..i].contains(r) {
+                    add(
+                        format!("{key}.repos[{i}]"),
+                        format!("{r:?} is listed twice"),
+                    );
+                }
+            }
+            // One borg_command per host, so one borg major version per host.
+            let versions: HashSet<u8> = h
+                .repos
+                .iter()
+                .filter_map(|r| self.repos.get(r).map(|r| r.borg_version))
+                .collect();
+            if versions.len() > 1 {
+                add(
+                    format!("{key}.repos"),
+                    "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it \
+                     into two hosts"
+                        .into(),
+                );
+            }
+            if h.ssh.host_keys.is_empty() {
+                add(format!("{key}.ssh.host_key"), keyscan_hint(&h.ssh.host));
+            }
+            if h.sources.is_empty() {
+                add(
+                    format!("{key}.sources"),
+                    "must list at least one path".into(),
+                );
+            }
+            for repo in h.schedules.keys() {
+                if !h.repos.contains(repo) {
+                    add(
+                        format!("{key}.schedules.{repo}"),
+                        "is not one of the host's repos".into(),
+                    );
+                }
+            }
+        }
+        err
+    }
+}
+
+/// Host and repo names end up in secret names, file names and ssh aliases.
+fn check_name(name: &str) -> Option<String> {
+    let ok = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (!ok).then(|| "name must match [a-z0-9-]+ (it names secrets and files)".into())
+}
+
+fn keyscan_hint(hostname: &str) -> String {
+    format!("required; get it with `borg-cube keyscan {hostname}` and check the fingerprint")
+}
+
+// ---------------------------------------------------------------- values
+
+/// `deserialize_with` helpers: read a value, then check it. A failed check
+/// becomes a deserialization error at that key.
+mod de {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+    use std::time::Duration;
+
+    use serde::de::{Deserialize, Deserializer, Error};
+
+    use super::{Remote, RepoLocation};
+
+    fn read<'de, D, T, U>(d: D, check: impl FnOnce(T) -> Result<U, String>) -> Result<U, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        check(T::deserialize(d)?).map_err(D::Error::custom)
+    }
+
+    fn require(ok: bool, msg: &str) -> Result<(), String> {
+        if ok { Ok(()) } else { Err(msg.into()) }
+    }
+
+    pub fn non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |s: String| {
+            require(!s.trim().is_empty(), "must not be empty")?;
+            Ok(s)
+        })
+    }
+
+    pub fn cron<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |s: String| check_cron(&s).map(|()| s))
+    }
+
+    pub fn cron_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+        read(d, |m: BTreeMap<String, String>| {
+            for (k, v) in &m {
+                check_cron(v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            Ok(m)
+        })
+    }
+
+    fn check_cron(expr: &str) -> Result<(), String> {
+        if expr == crate::sched::MANUAL {
+            return Ok(());
+        }
+        if expr.split_whitespace().count() != 5 {
+            return Err(format!(
+                "{expr:?}: needs 5 fields (minute hour day month weekday)"
+            ));
+        }
+        croner::Cron::from_str(expr)
+            .map(|_| ())
+            .map_err(|e| format!("{expr:?}: {e}"))
+    }
+
+    pub fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        read(d, |s: String| match humantime::parse_duration(&s) {
+            Ok(d) if !d.is_zero() => Ok(d),
+            Ok(_) => Err("must be longer than zero".into()),
+            Err(e) => Err(format!("{s:?}: {e}")),
+        })
+    }
+
+    pub fn command<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        read(d, |c: Vec<String>| {
+            require(
+                c.first().is_some_and(|p| !p.trim().is_empty()),
+                "must not be empty",
+            )?;
+            Ok(c)
+        })
+    }
+
+    pub fn patterns<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        read(d, |v: Vec<String>| {
+            require(
+                v.iter().all(|p| !p.trim().is_empty()),
+                "patterns must not be empty",
+            )?;
+            Ok(v)
+        })
+    }
+
+    pub fn abs_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        read(d, |v: Vec<String>| {
+            match v.iter().find(|p| !p.starts_with('/')) {
+                Some(p) => Err(format!("{p:?}: must be an absolute path")),
+                None => Ok(v),
+            }
+        })
+    }
+
+    pub fn abs_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        read(d, |p: String| {
+            require(p.starts_with('/'), "must be an absolute path")?;
+            Ok(Some(p))
+        })
+    }
+
+    pub fn borg_version<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        read(d, |v: u8| {
+            require(v == 1 || v == 2, "must be 1 or 2")?;
+            Ok(v)
+        })
+    }
+
+    pub fn remote<'de, D: Deserializer<'de>>(d: D) -> Result<RepoLocation, D::Error> {
+        Remote::deserialize(d).map(RepoLocation::Remote)
+    }
+
+    pub fn origin<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |o: String| {
+            let rest = if let Some(r) = o.strip_prefix("https://") {
+                r
+            } else if let Some(r) = o.strip_prefix("http://") {
+                require(
+                    r.split([':', '/']).next() == Some("localhost"),
+                    "must be https:// (WebAuthn needs it), or http://localhost",
+                )?;
+                r
+            } else {
+                return Err("must start with https://".into());
+            };
+            require(
+                !rest.is_empty() && !rest.contains('/'),
+                "must be scheme://host[:port] with no path",
+            )?;
+            crate::web::webauthn::relying_party(&o, &crate::web::rp_id(&o))?;
+            Ok(o)
+        })
+    }
+
+    pub fn passkey<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |p: String| {
+            crate::web::webauthn::decode_passkey(&p)?;
+            Ok(p)
+        })
+    }
+
+    pub fn mac<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |s: String| {
+            let parts: Vec<&str> = s.split([':', '-']).collect();
+            require(
+                parts.len() == 6
+                    && parts
+                        .iter()
+                        .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit())),
+                "must look like aa:bb:cc:dd:ee:ff",
+            )?;
+            Ok(s)
+        })
+    }
+
+    pub fn broadcast<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        read(d, |s: String| {
+            require(
+                s.parse::<std::net::IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok(),
+                "must be an IP address (e.g. 192.168.1.255), optionally with :port",
+            )?;
+            Ok(s)
+        })
+    }
+
+    const KEY_TYPES: &[&str] = &[
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    ];
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    /// One key line or a list, normalised to "type base64" (comments
+    /// dropped). Missing is reported by `Config::check`, with a hint.
+    pub fn host_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        read(d, |v: OneOrMany| {
+            let lines = match v {
+                OneOrMany::One(s) => vec![s],
+                OneOrMany::Many(v) => v,
+            };
+            lines
+                .iter()
+                .map(|line| {
+                    let mut words = line.split_whitespace();
+                    let (Some(kind), Some(blob)) = (words.next(), words.next()) else {
+                        return Err(format!("{line:?}: expected \"<type> <base64>\""));
+                    };
+                    require(
+                        KEY_TYPES.contains(&kind),
+                        &format!("unknown key type {kind:?}"),
+                    )?;
+                    require(
+                        blob.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+                        &format!("key for {kind} is not base64"),
+                    )?;
+                    Ok(format!("{kind} {blob}"))
+                })
+                .collect()
+        })
+    }
 }
 
 // ---------------------------------------------------------------- tests
@@ -976,7 +930,7 @@ origin = "https://b.example.com"
 repos     = ["a"]
 ssh       = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
 sources   = ["/home"]
-schedules = { z = "bad" }
+schedules = { z = "0 3 * * *" }
 "#,
         )
         .unwrap_err()
@@ -1016,28 +970,55 @@ schedules = { z = "bad" }
     }
 
     #[test]
-    fn bad_values_are_all_reported() {
+    fn problems_across_values_are_all_reported() {
         let text = minimal()
             .replace(
-                "sources = [\"/home\"]",
-                "sources = [\"home\"]\nschedule = \"every hour\"\nmount_max = \"soon\"",
+                "repos   = [\"laptop\", \"laptop-offsite\"]",
+                "repos = [\"laptop\", \"nope\", \"laptop\"]\nschedules = { other = \"0 3 * * *\" }",
             )
             .replace(
-                "repos   = [\"laptop\", \"laptop-offsite\"]",
-                "repos = [\"laptop\", \"nope\"]",
-            )
-            .replace("[repos.laptop]", "[repos.laptop]\nborg_version = 3");
-        let e = errors(&text);
-        let joined = e.join("\n");
+                "[repos.laptop]",
+                "[repos.laptop]\nretention = { daily = 0 }",
+            );
+        let joined = errors(&text).join("\n");
         for want in [
-            "hosts.laptop.sources[0]: must be an absolute path",
-            "hosts.laptop.schedule:",
-            "hosts.laptop.mount_max:",
             "hosts.laptop.repos[1]: no repo named \"nope\"",
-            "repos.laptop.borg_version: must be 1 or 2",
+            "hosts.laptop.repos[2]: \"laptop\" is listed twice",
+            "hosts.laptop.schedules.other: is not one of the host's repos",
+            "repos.laptop.retention: keeps nothing",
         ] {
             assert!(joined.contains(want), "missing {want:?} in:\n{joined}");
         }
+    }
+
+    #[test]
+    fn a_bad_value_names_its_key() {
+        let bad = |from: &str, to: &str| errors(&minimal().replace(from, to)).join("\n");
+        let e = bad("sources = [\"/home\"]", "sources = [\"home\"]");
+        assert!(
+            e.starts_with("hosts.laptop.sources: \"home\": must be an absolute path"),
+            "{e}"
+        );
+        let e = bad(
+            "sources = [\"/home\"]",
+            "sources = [\"/home\"]\nmount_max = \"soon\"",
+        );
+        assert!(e.starts_with("hosts.laptop.mount_max: \"soon\""), "{e}");
+        let e = bad("[repos.laptop]", "[repos.laptop]\nborg_version = 3");
+        assert_eq!(e, "repos.laptop.borg_version: must be 1 or 2");
+    }
+
+    #[test]
+    fn a_bad_default_names_defaults() {
+        let e = errors(&minimal().replace("[web]", "[defaults]\nschedule = \"hourly\"\n\n[web]"));
+        assert!(
+            e[0].starts_with(
+                "defaults.schedule (used by hosts.laptop): \"hourly\": needs 5 fields"
+            ),
+            "{e:?}"
+        );
+        let e = errors(&minimal().replace("[web]", "[defaults]\nsources = []\n\n[web]"));
+        assert!(e[0].starts_with("defaults.sources: not a setting"), "{e:?}");
     }
 
     #[test]
@@ -1066,7 +1047,7 @@ schedules = { z = "bad" }
         );
         assert!(
             errors(&minimal().replace("[web]\norigin = \"https://backup.example.com\"", ""))[0]
-                .starts_with("web.origin: required")
+                .contains("missing field `web`")
         );
     }
 
