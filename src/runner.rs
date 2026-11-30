@@ -233,7 +233,6 @@ pub struct Undo {
 /// What a job's bootstrap needs once the tunnel is up.
 pub struct Tunnel {
     pub dir: String,
-    pub relay: crate::config::Relay,
     pub url: String,
     pub preflight: bootstrap::Preflight,
 }
@@ -275,8 +274,10 @@ pub async fn open_tunnel(
     d.log(
         run,
         format!(
-            "preflight: {} on {}, relays {:?}",
-            p.borg_version, p.uname, p.relays
+            "preflight: {} on {}{}",
+            p.borg_version,
+            p.uname,
+            if p.socat { "" } else { ", no socat" }
         ),
     );
     let Some(dir) = p.dir.clone() else {
@@ -289,7 +290,12 @@ pub async fn open_tunnel(
     if let Err(e) = backend.check_version(&p.borg_version) {
         return Err(failed(format!("{}: {e}", host.name)));
     }
-    let relay = bootstrap::choose_relay(host.relay, &p.relays).map_err(failed)?;
+    if !p.socat {
+        return Err(failed(format!(
+            "{}: socat isn't installed on the client (borg-cube needs it next to borg)",
+            host.name
+        )));
+    }
 
     // 3. Listener.
     let sock = paths::runtime_dir().join(format!("job-{run}.sock"));
@@ -309,7 +315,6 @@ pub async fn open_tunnel(
 
     Ok(Tunnel {
         dir,
-        relay,
         url: backend.client_repo_url(&repo.serve_path()),
         preflight: p,
     })
@@ -475,7 +480,6 @@ async fn create_steps(
     let env = backend.non_interactive_env();
     let script = bootstrap::job_script(&bootstrap::Job {
         dir: &t.dir,
-        relay: t.relay,
         passphrase_env: backend.passphrase_env(),
         passphrase: &passphrase,
         repo_url: &t.url,

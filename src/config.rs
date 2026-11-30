@@ -45,7 +45,6 @@ struct RawDefaults {
     probe_every: Option<String>,
     borg_command: Option<Vec<String>>,
     mount_command: Option<Vec<String>>,
-    relay: Option<Relay>,
     mount_max: Option<String>,
     pre_hook: Option<Vec<String>>,
     post_hook: Option<Vec<String>>,
@@ -93,7 +92,6 @@ struct RawHost {
     probe_every: Option<String>,
     borg_command: Option<Vec<String>>,
     mount_command: Option<Vec<String>>,
-    relay: Option<Relay>,
     mount_point: Option<String>,
     mount_max: Option<String>,
     pre_hook: Option<Vec<String>>,
@@ -214,16 +212,6 @@ impl Default for Retention {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Relay {
-    #[default]
-    Auto,
-    Socat,
-    Python3,
-    Nc,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeOnLan {
@@ -244,7 +232,6 @@ pub struct Host {
     pub probe_every: Duration,
     pub borg_command: Vec<String>,
     pub mount_command: Vec<String>,
-    pub relay: Relay,
     /// None means `<home of ssh.user>/borg-cube`, resolved on the client.
     pub mount_point: Option<String>,
     #[serde(serialize_with = "ser_duration")]
@@ -628,7 +615,6 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                 probe_every,
                 borg_command,
                 mount_command,
-                relay: h.relay.or(d.relay).unwrap_or_default(),
                 mount_point: h.mount_point,
                 mount_max,
                 pre_hook: h
@@ -846,7 +832,6 @@ exclude = ["/home/*/Downloads"]
         assert_eq!(h.mount_command, h.borg_command);
         assert_eq!(h.ssh.port, 22);
         assert_eq!(h.ssh.host_keys, vec![KEY.to_string()], "comment dropped");
-        assert_eq!(h.relay, Relay::Auto);
 
         let r = &c.repos["laptop"];
         assert!(r.append_only);
