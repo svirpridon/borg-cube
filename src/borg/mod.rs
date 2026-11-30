@@ -11,6 +11,7 @@ macro_rules! argv {
 }
 
 mod v1;
+mod v2;
 
 use crate::config::{Repo, RepoLocation, Retention};
 use crate::ipc::{ArchiveInfo, ArchiveStats, RunStatus};
@@ -18,6 +19,7 @@ use crate::paths;
 use crate::ssh;
 
 pub use v1::V1;
+pub use v2::V2;
 
 /// How long borg waits for a repo lock held by someone else. borg-cube's
 /// own per-repo mutex means this only matters for a stale lock, or for
@@ -32,10 +34,17 @@ pub struct CreateSpec<'a> {
     pub compression: &'a str,
 }
 
+/// One archive, by name and id (borg 1 mounts by name; in borg 2 names
+/// are a series, so it mounts by id).
+pub struct ArchiveRef<'a> {
+    pub name: &'a str,
+    pub id: &'a str,
+}
+
 /// What a client-side `mount` needs.
 pub struct MountSpec<'a> {
     /// None mounts the whole repo (one dir per archive).
-    pub archive: Option<&'a str>,
+    pub archive: Option<ArchiveRef<'a>>,
     pub mount_point: &'a str,
     /// Extra FUSE options, e.g. `allow_other`.
     pub options: &'a [String],
@@ -67,6 +76,29 @@ pub trait BorgBackend: Send + Sync {
     /// ignores it); the path must match `serve --restrict-to-repository`,
     /// and must be the same on every run, or borg sees a relocated repo.
     fn client_repo_url(&self, repo_path: &str) -> String;
+
+    /// The URL the server's borg uses for a repo reached over ssh.
+    fn ssh_repo_url(&self, user: &str, host: &str, port: u16, path: &str) -> String {
+        // borg 1: "/./" means relative to the login's home.
+        let path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/./{path}")
+        };
+        format!("ssh://{user}@{host}:{port}{path}")
+    }
+
+    /// Whether BORG_RSH must carry `-p <port>` itself.
+    fn rsh_includes_port(&self) -> bool {
+        false
+    }
+
+    /// `migrate` from a borg 1 repo: the arguments to create the new repo
+    /// from the old one's key material (`create`), or to copy its archives.
+    /// None if this version can't be a migration target.
+    fn migrate_args(&self, _other_repo: &str, _create: bool) -> Option<Vec<String>> {
+        None
+    }
 
     /// Environment that keeps borg from ever prompting (on the client its
     /// stdin would be the rest of the bootstrap script).
@@ -120,24 +152,61 @@ pub fn backend(repo: &Repo) -> Result<Box<dyn BorgBackend>, String> {
 pub fn backend_for(version: u8) -> Result<Box<dyn BorgBackend>, String> {
     match version {
         1 => Ok(Box::new(V1)),
-        2 => Err("borg 2 repos are not supported yet (planned for M9)".into()),
+        2 => Ok(Box::new(V2)),
         v => Err(format!("unknown borg version {v}")),
     }
 }
 
 /// The repo URL the *server's* borg uses: the local path, or ssh to the
-/// repo host (absolute path, or `/./` for relative to the login's home).
+/// repo host in the version's URL syntax.
 pub fn server_repo_url(repo: &Repo) -> String {
+    let b = backend_for(repo.borg_version).unwrap_or_else(|_| Box::new(V1));
+    url_for(b.as_ref(), repo)
+}
+
+/// `repo`'s URL as `b`'s borg writes it (for migrate, borg 2 names a
+/// borg 1 repo).
+pub fn url_for(b: &dyn BorgBackend, repo: &Repo) -> String {
     match &repo.location {
         RepoLocation::Local { path } => path.display().to_string(),
-        RepoLocation::Remote(r) => {
-            let path = if r.path.starts_with('/') {
-                r.path.clone()
-            } else {
-                format!("/./{}", r.path)
-            };
-            format!("ssh://{}@{}:{}{}", r.user, r.host, r.port, path)
-        }
+        RepoLocation::Remote(r) => b.ssh_repo_url(&r.user, &r.host, r.port, &r.path),
+    }
+}
+
+/// The version from a `--version` line: "borg 1.4.3", or "borg2 2.0.0b25"
+/// (borg prints the name it was run as).
+pub fn version_of(line: &str) -> Option<&str> {
+    let mut w = line.split_whitespace();
+    match (w.next(), w.next()) {
+        (Some(prog), Some(v)) if prog.starts_with("borg") => Some(v),
+        _ => None,
+    }
+}
+
+/// One line of `--log-json` stderr (the same format in borg 1 and 2).
+pub fn parse_log_json(line: &str) -> Option<LogLine> {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct J {
+        #[serde(rename = "type")]
+        kind: String,
+        levelname: Option<String>,
+        message: Option<String>,
+    }
+    match serde_json::from_str::<J>(line) {
+        Ok(j) if j.kind == "log_message" => Some(LogLine {
+            level: j.levelname,
+            message: j.message.unwrap_or_default(),
+        }),
+        // progress and file-status lines: not worth a log line
+        Ok(_) => None,
+        Err(_) => Some(LogLine {
+            level: None,
+            message: line.to_string(),
+        }),
     }
 }
 
@@ -169,7 +238,11 @@ pub fn server_env(
             alias: crate::hostkeys::repo_alias(&repo.name),
         };
         let mut rsh = vec!["ssh".to_string()];
-        rsh.extend(ssh::base_args_without_port(&t));
+        if backend.rsh_includes_port() {
+            rsh.extend(ssh::base_args(&t));
+        } else {
+            rsh.extend(ssh::base_args_without_port(&t));
+        }
         env.push(("BORG_RSH".into(), crate::shell::join(&rsh)));
         env.push(("BORG_REMOTE_PATH".into(), r.borg_path.clone()));
     }
@@ -224,6 +297,13 @@ remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path
         // local repos need no ssh
         let env = server_env(&V1, &c.repos["laptop"], "pw");
         assert!(!env.iter().any(|(k, _)| k == "BORG_RSH"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version_of("borg 1.4.3\n"), Some("1.4.3"));
+        assert_eq!(version_of("borg2 2.0.0b25"), Some("2.0.0b25"));
+        assert_eq!(version_of("sh: borg: not found"), None);
     }
 
     #[test]

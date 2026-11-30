@@ -32,3 +32,15 @@ jobs:
       - run: podman --version
       - run: tests/integration/m1.sh
       - run: tests/integration/m2.sh
+      - run: tests/integration/m6.sh
+      - run: tests/integration/m7.sh
+      - run: tests/integration/m9.sh
+
+  image:
+    # The release image builds (amd64) on every PR and runs as the README
+    # says; image.yml publishes.
+    runs-on: ubuntu-24.04
+    needs: check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: tests/integration/m8.sh

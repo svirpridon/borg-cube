@@ -1,0 +1,37 @@
+# docker compose / podman compose. Create the secret files next to this
+# file first (see README.md), then: docker compose up -d
+services:
+  borg-cube:
+    image: ghcr.io/svirpridon/borg-cube:latest
+    container_name: borg-cube
+    hostname: borg-cube           # fixed, so borg recognises its own stale locks
+    restart: unless-stopped
+    stop_grace_period: 60s        # running backups get time to checkpoint
+    ports:
+      - "127.0.0.1:8484:8484"     # behind a TLS reverse proxy
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./etc:/etc/borg-cube:ro   # the directory, so live reload sees edits
+      - state:/var/lib/borg-cube
+      - ./repos:/srv/borg
+    tmpfs:
+      - /run/borg-cube:mode=0700
+    secrets:
+      - borg-cube-ssh-key
+      - borg-cube-passphrase-laptop
+      - borg-cube-passphrase-laptop-offsite
+      - borg-cube-passphrase-desktop
+
+volumes:
+  state:
+
+secrets:
+  borg-cube-ssh-key:
+    file: ./secrets/id_ed25519
+  borg-cube-passphrase-laptop:
+    file: ./secrets/laptop.pass
+  borg-cube-passphrase-laptop-offsite:
+    file: ./secrets/laptop-offsite.pass
+  borg-cube-passphrase-desktop:
+    file: ./secrets/desktop.pass

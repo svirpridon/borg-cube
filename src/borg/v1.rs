@@ -64,7 +64,7 @@ impl BorgBackend for V1 {
 
     fn check_version(&self, line: &str) -> Result<(), String> {
         // "borg 1.4.3"
-        let version = line.trim().strip_prefix("borg ").unwrap_or("");
+        let version = super::version_of(line).unwrap_or("");
         let major = version.split('.').next().unwrap_or("");
         if major == "1" {
             Ok(())
@@ -137,8 +137,8 @@ impl BorgBackend for V1 {
         if !spec.options.is_empty() {
             a.extend(argv!["-o", spec.options.join(",")]);
         }
-        a.push(match spec.archive {
-            Some(name) => format!("::{name}"),
+        a.push(match &spec.archive {
+            Some(r) => format!("::{}", r.name),
             None => "::".into(),
         });
         a.push(spec.mount_point.into());
@@ -227,29 +227,7 @@ impl BorgBackend for V1 {
     }
 
     fn parse_log_line(&self, line: &str) -> Option<LogLine> {
-        let line = line.trim_end();
-        if line.is_empty() {
-            return None;
-        }
-        #[derive(Deserialize)]
-        struct J {
-            #[serde(rename = "type")]
-            kind: String,
-            levelname: Option<String>,
-            message: Option<String>,
-        }
-        match serde_json::from_str::<J>(line) {
-            Ok(j) if j.kind == "log_message" => Some(LogLine {
-                level: j.levelname,
-                message: j.message.unwrap_or_default(),
-            }),
-            // progress and file-status lines: not worth a log line
-            Ok(_) => None,
-            Err(_) => Some(LogLine {
-                level: None,
-                message: line.to_string(),
-            }),
-        }
+        super::parse_log_json(line)
     }
 
     fn parse_create_stats(&self, stdout: &str) -> Option<ArchiveStats> {
@@ -442,7 +420,10 @@ mod tests {
     #[test]
     fn mount_args() {
         let a = V1.mount_args(&MountSpec {
-            archive: Some("laptop-1"),
+            archive: Some(super::super::ArchiveRef {
+                name: "laptop-1",
+                id: "ab12",
+            }),
             mount_point: "/home/me/borg-cube/laptop",
             options: &["allow_other".into()],
         });

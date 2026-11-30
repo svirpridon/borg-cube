@@ -332,13 +332,13 @@ with key, known_hosts and `borg_path`).
 | Concern | Borg 1.4 | Borg 2 (beta; re-check at M1) |
 |---|---|---|
 | Binary in the container | `borg` (from apk) | `borg2` (venv, see container) |
-| Repo selection | `BORG_REPO` / `REPO::ARCHIVE` | `BORG_REPO` / `-r REPO`, no `::` |
-| Create repo | `init -e repokey-blake2` | `repo-create -e repokey-blake2-chacha20-poly1305` (verify) |
+| Repo selection | `BORG_REPO` / `REPO::ARCHIVE` | `BORG_REPO` / `-r REPO`, no `::`; `ssh://host//abs` |
+| Create repo | `init -e repokey-blake2` | `repo-create -e chacha20-poly1305` (b25) |
 | Archive identity | unique name | name is a series, archives identified by id: index by id |
-| List archives | `list --json` (+ `info --json` for stats) | `repo-list --json` (verify) |
-| Append-only | `serve --append-only` | append-only was reworked: verify what 2.x offers (e.g. repo permissions) before M2 |
+| List archives | `list --json` (+ `info --json` for stats) | `repo-list --json` (+ `info --json -a 'sh:*'`) |
+| Append-only | `serve --append-only` (deletes are queued, see the tamper check) | `serve --rest --permissions no-delete` (deletes are refused) |
 | Space reclaim | `prune` then `compact` | `prune`/`delete` only mark; `compact` frees space |
-| Mount | `mount --foreground REPO[::A] MP` | `mount --foreground -r REPO [-a A] MP` (verify) |
+| Mount | `mount --foreground ::A MP` | `mount --foreground --match-archives aid:<id> MP` |
 
 Rule: **don't use borg 2 for real data until it's final.** Ship the V2
 backend behind the per-repo setting, tested in CI, so switching later is a
@@ -553,8 +553,9 @@ web_sessions(id_hash PRIMARY KEY, created, last_seen)
 
 ## Web UI (tiny)
 
-Server-rendered HTML with htmx (vendored, embedded in the binary); no SPA, no
-JS build step.
+Server-rendered HTML (minijinja templates embedded in the binary) and one
+small vanilla JS file for the passkey ceremonies and live updates; no SPA,
+no htmx, no JS build step. Every button is a plain HTML form POST.
 
 - **Dashboard:** hosts, each with its targets (local / offsite): last
   success, next due, current run and live log tail (server-sent events),
@@ -603,9 +604,15 @@ for auth.
   SameSite=Strict`), stored server-side in SQLite, with idle and absolute
   expiry. State-changing actions are POST-only, and the server checks that
   `Origin` equals the configured origin.
-- **Library:** `webauthn-rs`. Verify at M6 that its credential type can be
-  built from, and written as, the three TOML fields. If not, store its
-  serialized form in one `passkey = "…"` string field instead.
+- **Library:** none. `webauthn-rs` needs OpenSSL, which complicates the
+  static musl build, so `src/web/webauthn.rs` does the small part needed:
+  "none" attestation, ES256 (P-256) and Ed25519 signatures (`p256`,
+  `ed25519-dalek`), a minimal CBOR reader, and checks of type, challenge
+  (single use, 5 min), origin, RP ID hash, user presence and the sign
+  counter. RS256 isn't offered, so a Windows Hello authenticator that only
+  does RS256 can't register; every common passkey provider and security
+  key does ES256. The TOML's `public_key` is the authenticator's COSE key,
+  base64url; the config validation decodes it.
 
 ## CLI
 
@@ -712,7 +719,8 @@ reload` or SIGHUP also reloads it.
   - async and processes: `tokio`
   - JSON (IPC protocol, borg's `--json` / `--log-json`): `serde_json`
   - log output: `tracing-subscriber` (fmt only, no env-filter)
-  - web: `axum`, plus `tokio-stream` for server-sent events
+  - web: `axum` (with `futures-util`, already in its tree, for the SSE
+    stream)
   - templates: `minijinja` (templates embedded with `include_str!`)
   - SQLite: `rusqlite` with `bundled`
   - config: `serde` + `toml`
@@ -723,8 +731,9 @@ reload` or SIGHUP also reloads it.
     previous and next fire time; brings in `chrono`, whose `Local` follows
     the container's `TZ`)
   - unix permissions and signals: `nix`
-  - passkeys: `webauthn-rs`
-  - randomness: `getrandom` (setup token, session IDs)
+  - passkeys: `p256`, `ed25519-dalek`, `sha2` (pure Rust; see "Auth")
+  - randomness: `/dev/urandom` read directly (setup token, session IDs,
+    challenges); no crate
 
   Keep this list short; justify any addition. In use after M5: tokio,
   serde, serde_json, toml (1.x), clap, tracing, tracing-subscriber,
@@ -761,8 +770,7 @@ A multi-stage `Dockerfile`:
    - no socat and no FUSE needed on the server (mounts happen on clients).
 
 Borg's official standalone binaries are built for glibc and won't run on
-Alpine, so borg 2 is built from source. Record the actual image size at M8
-(estimate: ~110–130 MB, almost all borg + Python). A build argument
+Alpine, so borg 2 is built from source. The image is 155 MB (see M8). A build argument
 `WITH_BORG2=0` gives a smaller image with borg 1 only.
 
 ### Container layout (fixed; not in the config)
@@ -896,8 +904,10 @@ src/
   control.rs         control socket server, event-stream fan-out
   daemon.rs          startup recovery, signals, graceful shutdown, health,
                      config live reload
-  web/               axum routes, templates, SSE log tail
-tests/integration/   docker compose: server, client(s), fake offsite repo host
+  web/mod.rs         axum routes, auth guard, actions, SSE
+  web/pages.rs       pages (templates in web/templates, JS + CSS in web/static)
+  web/webauthn.rs    passkey registration and assertion checks
+tests/integration/   podman scripts (lib.sh, m1/m2/m6/m7/m8/m9.sh): server, client, offsite
 .github/workflows/   ci.yml, image.yml
 .github/dependabot.yml
 ```
@@ -1007,6 +1017,86 @@ mounted. Notes from building it:
 - `msg extend` adds time to the current expiry (`--for`, default
   `mount_max`).
 
+M6 is done (2026-11-30): `src/web/tests.rs` drives the real router with a
+software authenticator (setup → register → reload → login → use →
+logout; wrong Origin, forged cookie, replayed assertion, expired and
+used-up setup tokens, open redirects), and `tests/integration/m6.sh`
+does it over HTTP against the daemon under podman, with a Python software
+passkey: token in the log, `msg setup-url`, register, paste the snippet
+(live reload ends setup mode), log in, "Back up now" starts a run through
+the daemon, SSE carries it, a broken config is rejected and reported.
+Notes from building it:
+- Sessions: idle expiry 24 h, absolute 7 days; the cookie is
+  `HttpOnly; SameSite=Strict` (+ `Secure` for an https origin), and only
+  its SHA-256 is stored.
+- Every response carries a strict CSP (`script-src 'self'`, no inline
+  script), `X-Frame-Options: DENY`, `no-store`.
+- `msg setup-url` issues a fresh token if the old one expired (only in
+  setup mode; whoever can run it controls the container anyway).
+- The web UI listens on `0.0.0.0:8484`; `BORG_CUBE_WEB_ADDR` overrides it
+  for local development only.
+- Live pages re-render `<main>` on any daemon event (debounced); a run
+  page appends its log lines from the SSE stream.
+
+M9 is done (2026-11-30): `tests/integration/m9.sh` runs borg 2.0.0b25 on
+server, client and offsite: init (local and remote), backups to both in
+one session, prune to the retention, the index matching both repos,
+check, reindex, mounting one archive on the client by id, a compromised
+borg 2 client whose delete the server refuses, and `msg migrate` from a
+borg 1 repo (again: a no-op). What borg 2 (b25) turned out to need:
+- **serve:** `borg2 serve --rest --backend FILE:<path>
+  --restrict-to-repository <path> --permissions no-delete` (HTTP over
+  stdio). **`no-delete` is append-only enforced by the server:** a
+  client's `delete`/`prune` through the tunnel fails (exit 2) and nothing
+  vanishes, so nothing freezes. The tamper check still runs.
+- `repo-create --encryption chacha20-poly1305`; archive names are a series
+  (borg-cube uses the host name), archives are told apart by id: prune
+  takes the series name, mount takes `--match-archives aid:<id>`, and
+  `msg mount` accepts an archive name, id or unique id prefix.
+- URLs: `ssh://host/rel/path` is relative to the login's home,
+  `ssh://host//abs/path` is absolute. A custom `BORG_RSH` is used
+  verbatim, so it carries `-p <port>` itself (borg 1 adds it).
+- `--version` prints the name it was run as (`borg2 2.0.0b25`); exit codes
+  are "modern": 100–127 are warnings, 13 is "repo does not exist".
+- `info --json` stats have no compressed size (shown as 0).
+- Prune with only `hourly` set keeps the oldest archive under a
+  `yearly[oldest]` rule; set the retention you mean.
+- Client mounts need llfuse, pyfuse3 or mfusepy in borg 2's environment.
+- **migrate:** `repo-create --other-repo <old> --from-borg1`, then
+  `transfer --other-repo <old> --from-borg1 --recompress never
+  --chunker-params buzhash,19,23,21,4095`. borg 1's `repokey-blake2` hashes
+  chunk ids with BLAKE2, which borg 2 doesn't offer, so the data is
+  re-chunked; archive ids change. Transfer copies only what's missing, so
+  it can run again. Migrated archives keep their borg 1 names, so each is
+  its own series and the per-host prune leaves them alone: remove them
+  by hand when they're no longer wanted. At most one of the two repos may
+  be remote (borg 2 gets one `BORG_RSH`).
+- A host's repos must all use one borg version (one `borg_command`).
+
+M8 is done (2026-11-30), apart from the first publish, which needs a `v*`
+tag pushed: `tests/integration/m8.sh` builds the release image from the
+`Dockerfile` and runs it as the README says (podman secrets, config dir,
+tmpfs runtime dir): podman reports it healthy, a backup works, `podman
+stop` during a create and during a mount leaves both ends clean, and a
+restart keeps the history. Notes:
+- Image size: 155 MB (amd64; estimated 110–130): alpine 3.24, borg 1.4.5,
+  borg 2.0.0b25 in a venv on the system Python 3.14 (which needs
+  `python3-extra` for `compression.zstd`). `--build-arg WITH_BORG2=0`
+  leaves borg 2 out.
+- `podman build --format docker` keeps the `HEALTHCHECK` (OCI format
+  drops it); `image.yml` builds with buildx, which keeps it.
+- `image.yml`: amd64 and arm64 on native runners, pushed by digest and
+  merged into one manifest list with `docker buildx imagetools create`,
+  then a provenance attestation. Action SHAs were looked up with `git
+  ls-remote` on 2026-11-30; Dependabot keeps them, the crates and the base
+  images current.
+- `examples/` has a commented `config.toml`, a Quadlet unit and a compose
+  file; the README covers install, the three client login modes
+  (authorized_keys options, sudoers, polkit, FUSE), rsync.net and
+  recovery.
+- To verify on a real account: rsync.net's borg binary names
+  (`borg_path`); the remote version preflight refuses a wrong one.
+
 | # | Deliverable | Done when |
 |---|---|---|
 | M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
@@ -1015,10 +1105,10 @@ mounted. Notes from building it:
 | M3 ✅ | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
 | M4 ✅ | Archive list in SQLite + reconcile; `archives`, `reindex` | The archive rows match the repo after create and prune, for local and remote repos |
 | M5 ✅ | Daemon scheduler: per-target cron due-ness, probe, WoL, retries, `target_state` | A sleeping host gets backed up within one probe interval of waking |
-| M6 | Web UI on top of `event-stream` and the same requests, passkey auth, setup mode, config live reload, `msg setup-url` | Every UI action goes through the same control API as its CLI command; first start under podman → token in the log → passkey registered → login works |
+| M6 ✅ | Web UI on top of `event-stream` and the same requests, passkey auth, setup mode, config live reload, `msg setup-url` | Every UI action goes through the same control API as its CLI command; first start under podman → token in the log → passkey registered → login works |
 | M7 ✅ | Client mounts: `mount.rs`, `msg mount` / `unmount` / `extend` / `mounts`, UI buttons, `mount_max`, preflight FUSE checks, stale-mount sweep | Mount from the UI shows the archive on the client in all three login modes; unmount, timeout, a dropped link and daemon shutdown each leave no mount, socket or dir behind; a create waits while the repo is mounted |
-| M8 | Container (Dockerfile above, tini, healthcheck), `image.yml` publishing to GHCR (amd64 + arm64), Dependabot, compose and Quadlet examples (stop timeout, restart, health), install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit, FUSE), rsync.net setup docs | A `v0.1.0` tag publishes a multi-arch image to `ghcr.io/<owner>/borg-cube`; a fresh install from the README using that image works; `podman stop` and a host reboot during a create and during a mount leave both ends clean; podman shows the container healthy; image size recorded |
-| M9 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
+| M8 ✅ | Container (Dockerfile above, tini, healthcheck), `image.yml` publishing to GHCR (amd64 + arm64), Dependabot, compose and Quadlet examples (stop timeout, restart, health), install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit, FUSE), rsync.net setup docs | A `v0.1.0` tag publishes a multi-arch image to `ghcr.io/<owner>/borg-cube`; a fresh install from the README using that image works; `podman stop` and a host reboot during a create and during a mount leave both ends clean; podman shows the container healthy; image size recorded |
+| M9 ✅ | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
 | M10 (later) | Restore to client through the tunnel; notifications (webhook/ntfy); per-target schedules | — |
 
 ## Test strategy
@@ -1032,7 +1122,7 @@ mounted. Notes from building it:
   known_hosts generation (aliases, key lists); archive-list parser for both
   borg versions (fixture files); reconcile; CLI argument parsing and exit
   codes.
-- **Integration:** docker compose with `server`, `client` and `offsite`
+- **Integration:** podman scripts with `server`, `client` and `offsite`
   containers (client runs sshd + borg + socat + FUSE; offsite runs sshd +
   borg and stands in for rsync.net; one client per borg version). CI runs the
   client with `--device /dev/fuse --cap-add SYS_ADMIN`.
@@ -1138,5 +1228,14 @@ Made:
     using them), instead of relying on borg's pid check.
 30. The binary is built in `rust:alpine` (local tests, CI and the image), so
     the bundled SQLite compiles against musl without a cross toolchain.
+
+31. Passkeys are verified by borg-cube's own small WebAuthn code (ES256 and
+    Ed25519, "none" attestation) instead of `webauthn-rs`, to keep OpenSSL
+    out of the static build. No htmx: plain forms and a little vanilla JS.
+
+32. borg 2 repos use `serve --rest --permissions no-delete`, so the server
+    refuses a client's deletes outright; `migrate` re-chunks (borg 2 has no
+    BLAKE2 id hash) and leaves migrated archives out of the per-host prune.
+33. A host's repos share one borg major version.
 
 Still open: none.

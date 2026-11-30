@@ -329,6 +329,14 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                         err.add(format!("web.passkeys[{i}].{k}"), "must not be empty");
                     }
                 }
+                if crate::web::webauthn::unb64(&p.credential_id).is_err() {
+                    err.add(format!("web.passkeys[{i}].credential_id"), "not base64url");
+                }
+                if let Err(e) = crate::web::webauthn::unb64(&p.public_key)
+                    .and_then(|k| crate::web::webauthn::cose_key(&k))
+                {
+                    err.add(format!("web.passkeys[{i}].public_key"), e);
+                }
             }
             Web {
                 origin: w.origin,
@@ -450,6 +458,20 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                     format!("{r:?} is listed twice"),
                 );
             }
+        }
+        // One borg_command per host, so one borg major version per host.
+        let mut versions: Vec<u8> = h
+            .repos
+            .iter()
+            .filter_map(|r| repos.get(r).map(|r| r.borg_version))
+            .collect();
+        versions.sort();
+        versions.dedup();
+        if versions.len() > 1 {
+            err.add(
+                format!("{key}.repos"),
+                "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it into two hosts",
+            );
         }
 
         if h.ssh.user.trim().is_empty() {
@@ -839,6 +861,26 @@ exclude = ["/home/*/Downloads"]
         );
         assert_eq!(c.hosts["laptop"].borg_command, vec!["nice", "borg"]);
         assert_eq!(c.hosts["laptop"].schedule, "0 */6 * * *");
+    }
+
+    #[test]
+    fn a_host_uses_one_borg_version() {
+        let e = parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[repos.a]
+[repos.b]
+borg_version = 2
+[hosts.h]
+repos   = ["a", "b"]
+ssh     = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+sources = ["/home"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("mixes borg 1 and borg 2"), "{e}");
     }
 
     #[test]

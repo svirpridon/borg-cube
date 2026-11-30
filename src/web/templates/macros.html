@@ -1,0 +1,24 @@
+{% macro btn(action, label, back, host="", repo="", run="", archive="", dur="", cls="") %}
+<form method="post" action="/action" class="inline">
+  <input type="hidden" name="action" value="{{ action }}">
+  <input type="hidden" name="back" value="{{ back }}">
+  {% if host %}<input type="hidden" name="host" value="{{ host }}">{% endif %}
+  {% if repo %}<input type="hidden" name="repo" value="{{ repo }}">{% endif %}
+  {% if run %}<input type="hidden" name="run" value="{{ run }}">{% endif %}
+  {% if archive %}<input type="hidden" name="archive" value="{{ archive }}">{% endif %}
+  {% if dur %}<input type="hidden" name="for" value="{{ dur }}">{% endif %}
+  <button class="{{ cls }}">{{ label }}</button>
+</form>
+{% endmacro %}
+
+{% macro status(st) %}
+{% if st == "Succeeded" %}<span class="st ok">succeeded</span>
+{% elif st == "SucceededWithWarnings" %}<span class="st warn">succeeded with warnings</span>
+{% elif st == "Running" %}<span class="st run">running</span>
+{% elif st == "Queued" %}<span class="st run">queued</span>
+{% elif st == "Cancelled" %}<span class="st">cancelled</span>
+{% elif st == "Interrupted" %}<span class="st warn">interrupted</span>
+{% else %}<span class="st bad">failed</span>{% endif %}
+{% endmacro %}
+
+{% macro what(r) %}{% if r.kind == "create" %}{{ r.host }} → {{ r.repo }}{% else %}{{ r.kind }} {{ r.repo }}{% if r.host %} ({{ r.host }}){% endif %}{% endif %}{% endmacro %}

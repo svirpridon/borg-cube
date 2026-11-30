@@ -32,6 +32,10 @@ pub enum Op {
     Reindex,
     Unfreeze,
     BreakLock,
+    /// Copy this (borg 2) repo's archives from a borg 1 repo.
+    Migrate {
+        from: String,
+    },
 }
 
 impl Op {
@@ -44,6 +48,7 @@ impl Op {
             Op::Reindex => "reindex",
             Op::Unfreeze => "unfreeze",
             Op::BreakLock => "break-lock",
+            Op::Migrate { .. } => "migrate",
         }
     }
 }
@@ -83,12 +88,31 @@ pub async fn server_borg(
     run: &str,
     stop: &mut Stop,
 ) -> Result<Result<BorgRun, String>, Reason> {
+    server_borg_with(d, repo, backend, args, Vec::new(), run, stop).await
+}
+
+/// `server_borg` with extra environment, which replaces variables of the
+/// same name (migrate: the other repo's passphrase and ssh).
+#[allow(clippy::too_many_arguments)]
+async fn server_borg_with(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    backend: &dyn BorgBackend,
+    args: Vec<String>,
+    extra: Vec<(String, String)>,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<Result<BorgRun, String>, Reason> {
     let passphrase = match secrets::passphrase(&repo.name) {
         Ok(p) => p,
         Err(e) => return Ok(Err(e)),
     };
-    let env = borg::server_env(backend, repo, &passphrase);
+    let mut env = borg::server_env(backend, repo, &passphrase);
     drop(passphrase);
+    for (k, v) in extra {
+        env.retain(|(x, _)| *x != k);
+        env.push((k, v));
+    }
     let mut cmd = Command::new(backend.server_binary());
     cmd.args(&args)
         .envs(env)
@@ -247,6 +271,26 @@ pub async fn execute(
         Op::Check => check(d, repo, b, run, stop).await,
         Op::Reindex => reindex(d, repo, b, run, stop).await,
         Op::Unfreeze => unfreeze(d, repo, b, run, stop).await,
+        Op::Migrate { from } => {
+            let Some(src) = cfg.repos.get(&from) else {
+                return Finished::failed(format!("no repo {from:?} in the config"));
+            };
+            let what = format!("migrate {run} to {}", repo.name);
+            let _src_guard = match d.locks.try_acquire(&src.name, &what) {
+                Ok(g) => g,
+                Err(holder) => {
+                    d.log(
+                        run,
+                        format!("waiting for repo {} (busy: {holder})", src.name),
+                    );
+                    match stop.or_stop(d.locks.acquire(&src.name, &what)).await {
+                        Ok(g) => g,
+                        Err(r) => return Finished::stopped(r),
+                    }
+                }
+            };
+            migrate(d, repo, src, b, run, stop).await
+        }
         Op::BreakLock => {
             let r = step!(server_borg(d, repo, b, b.break_lock_args(), run, stop).await);
             if r.ok() {
@@ -265,6 +309,16 @@ async fn init(
     run: &str,
     stop: &mut Stop,
 ) -> Finished {
+    if let Err(e) = check_remote_version(repo, b).await {
+        return Finished::failed(e);
+    }
+    // borg 1's init makes parent dirs itself; borg 2's repo-create doesn't.
+    if let RepoLocation::Local { path } = &repo.location
+        && let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return Finished::failed(format!("{}: {e}", parent.display()));
+    }
     d.log(
         run,
         format!("creating repo at {}", borg::server_repo_url(repo)),
@@ -480,6 +534,80 @@ async fn unfreeze(
     step!(reconcile(d, repo, b, None, run, stop).await);
     d.unfreeze(&repo.name);
     d.log(run, "repo unfrozen; the index now matches the repo");
+    Finished::ok()
+}
+
+/// Copy a borg 1 repo's archives into this borg 2 repo: create it from the
+/// old repo's key material if it doesn't exist, then `transfer` (which
+/// only copies what is missing, so it can be run again).
+async fn migrate(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    src: &Repo,
+    b: &dyn BorgBackend,
+    run: &str,
+    stop: &mut Stop,
+) -> Finished {
+    if let Err(e) = check_remote_version(repo, b).await {
+        return Finished::failed(e);
+    }
+    let src_pass = match secrets::passphrase(&src.name) {
+        Ok(p) => p,
+        Err(e) => return Finished::failed(e),
+    };
+    // borg 2 reads the old repo too, so its URL is in borg 2's syntax.
+    let other = borg::url_for(b, src);
+    let mut extra = vec![("BORG_OTHER_PASSPHRASE".to_string(), src_pass)];
+    if let RepoLocation::Remote(_) = &src.location {
+        // The old repo is the remote one: borg 2 reaches it with its ssh
+        // settings and starts its legacy `serve`.
+        for (k, v) in borg::server_env(b, src, "") {
+            if k == "BORG_RSH" || k == "BORG_REMOTE_PATH" {
+                extra.push((k, v));
+            }
+        }
+    }
+    let Some(create) = b.migrate_args(&other, true) else {
+        return Finished::failed(format!("repo {} can't be a migration target", repo.name));
+    };
+    let transfer = b.migrate_args(&other, false).expect("same backend");
+
+    if let RepoLocation::Local { path } = &repo.location
+        && let Some(parent) = path.parent()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let listed = step!(server_borg(d, repo, b, b.list_args(), run, stop).await);
+    if !listed.ok() {
+        if listed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| b.is_missing_repo_error(e))
+        {
+            d.log(
+                run,
+                format!("creating {} from {}'s key material", repo.name, src.name),
+            );
+            let r = step!(server_borg_with(d, repo, b, create, extra.clone(), run, stop).await);
+            if !r.ok() {
+                return Finished::failed(r.error("repo-create"));
+            }
+        } else {
+            return Finished::failed(listed.error("listing the target"));
+        }
+    }
+    d.log(
+        run,
+        format!(
+            "transferring archives from {} (borg 1) to {}",
+            src.name, repo.name
+        ),
+    );
+    let r = step!(server_borg_with(d, repo, b, transfer, extra, run, stop).await);
+    if !r.ok() {
+        return Finished::failed(r.error("transfer"));
+    }
+    step!(reconcile(d, repo, b, None, run, stop).await);
     Finished::ok()
 }
 

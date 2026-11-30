@@ -122,6 +122,14 @@ enum MsgCmd {
         #[command(flatten)]
         wait: Wait,
     },
+    /// Copy a borg 1 repo's archives into a borg 2 repo (`borg2 transfer`),
+    /// creating it from the old repo's key material if needed.
+    Migrate {
+        from: String,
+        to: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Re-read the config now.
     Reload,
     /// Reprint the passkey setup URL (setup mode only).
@@ -255,6 +263,13 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         MsgCmd::Reindex { repo, wait } => (Request::Reindex { repo: repo.clone() }, wait.wait),
         MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: r(repo) }, wait.wait),
         MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: r(repo) }, wait.wait),
+        MsgCmd::Migrate { from, to, wait } => (
+            Request::Migrate {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            wait.wait,
+        ),
         MsgCmd::Reload => (Request::Reload, false),
         MsgCmd::SetupUrl => (Request::SetupUrl, false),
         MsgCmd::Health => (Request::Health, false),

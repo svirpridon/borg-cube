@@ -379,7 +379,6 @@ impl Db {
 
     // ------------------------------------------------------------ web
 
-    #[allow(dead_code)] // used by the web UI (M6)
     pub fn passkey_counter(&self, credential_id: &str) -> R<u32> {
         self.c()
             .query_row(
@@ -392,7 +391,6 @@ impl Db {
             .map_err(e)
     }
 
-    #[allow(dead_code)] // used by the web UI (M6)
     pub fn set_passkey_counter(&self, credential_id: &str, n: u32) -> R<()> {
         self.c()
             .execute(
@@ -404,7 +402,6 @@ impl Db {
             .map_err(e)
     }
 
-    #[allow(dead_code)] // used by the web UI (M6)
     pub fn session_create(&self, id_hash: &str, now: u64) -> R<()> {
         self.c()
             .execute(
@@ -416,7 +413,6 @@ impl Db {
     }
 
     /// True if the session exists and is within both expiries; touches it.
-    #[allow(dead_code)] // used by the web UI (M6)
     pub fn session_check(&self, id_hash: &str, now: u64, idle: u64, absolute: u64) -> R<bool> {
         let c = self.c();
         c.execute(
@@ -433,7 +429,6 @@ impl Db {
         Ok(n == 1)
     }
 
-    #[allow(dead_code)] // used by the web UI (M6)
     pub fn session_delete(&self, id_hash: &str) -> R<()> {
         self.c()
             .execute("DELETE FROM web_sessions WHERE id_hash = ?1", [id_hash])

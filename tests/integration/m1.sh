@@ -90,6 +90,9 @@ id=$(msg run slow --json | grep -o '"runs":\["[^"]*' | cut -d'"' -f4)
 check "slow run started ($id)" test -n "$id"
 check "create is running" wait_for_create "$id"
 sleep 3
+d=$(x bc-client sh -c 'ls -d /tmp/borg-cube.* | head -1')
+check "the job dir is private (0700)" test "$(x bc-client stat -c %a "$d")" = 700
+check "another local user can't reach the socket" sh -c "! podman exec -u other bc-client socat - UNIX-CONNECT:$d/s.sock </dev/null >/dev/null 2>&1"
 check "cancel accepted" sh -c "podman exec bc-server borg-cube msg cancel $id >/dev/null"
 msg log "$id" -f >/dev/null 2>&1 || true
 info=$(msg runs --host slow --json)

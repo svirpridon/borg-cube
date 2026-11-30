@@ -75,6 +75,11 @@ pub enum Request {
         duration: Option<String>,
     },
     SetupUrl,
+    /// Copy a borg 1 repo's archives into a borg 2 repo (created if needed).
+    Migrate {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
