@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 
 use crate::daemon::{VERSION, fmt_time, now};
-use crate::ipc::{Event, Reply, Request, Response, RunInfo, RunStatus, Status};
+use crate::ipc::{Event, MountInfo, Reply, Request, Response, RunInfo, RunStatus, Status};
 use crate::paths;
 
 pub const EXIT_FAILED: i32 = 1;
@@ -31,7 +31,7 @@ pub struct MsgArgs {
 
 #[derive(Subcommand, Debug)]
 enum MsgCmd {
-    /// Hosts, targets, running jobs.
+    /// Hosts, targets, repos, running jobs, mounts.
     Status,
     /// Run history, newest first.
     Runs {
@@ -53,18 +53,92 @@ enum MsgCmd {
     Run {
         host: String,
         repo: Option<String>,
-        /// Wait for the runs to finish; exit 1 if any failed.
-        #[arg(short, long)]
-        wait: bool,
+        #[command(flatten)]
+        wait: Wait,
     },
-    /// Cancel a running job (and the rest of its session), with full teardown.
+    /// Cancel a running job (a backup cancels the rest of its session), with full teardown.
     Cancel { run: String },
+    /// A repo's archives, from the index.
+    Archives { repo: String },
+    /// Mounts on clients, and their time left.
+    Mounts,
+    /// Mount a repo (or one archive) on the client; prints the client path.
+    Mount {
+        host: String,
+        repo: String,
+        archive: Option<String>,
+        /// How long before it unmounts (default: the host's mount_max).
+        #[arg(long = "for", value_name = "DURATION")]
+        duration: Option<String>,
+    },
+    /// End a mount.
+    Unmount { host: String, repo: String },
+    /// Add time to a mount (default: the host's mount_max from now).
+    Extend {
+        host: String,
+        repo: String,
+        #[arg(long = "for", value_name = "DURATION")]
+        duration: Option<String>,
+    },
+    /// Create a repo (server side; local, or over SSH for a remote one).
+    Init {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Prune every host's archives in the repo by its retention, then compact.
+    Prune {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Free the space of deleted archives.
+    Compact {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Verify the repo (`borg check`).
+    Check {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Rebuild the archive index from the repo (all repos if none given).
+    Reindex {
+        repo: Option<String>,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// Clear a tamper freeze, after a human has looked; the index then follows the repo.
+    Unfreeze {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    /// `borg break-lock`; refused while borg-cube itself is using the repo.
+    BreakLock {
+        repo: String,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Re-read the config now.
     Reload,
+    /// Reprint the passkey setup URL (setup mode only).
+    SetupUrl,
+    /// Liveness probe for the container healthcheck; exit 0 or 1.
+    Health,
     /// CLI and daemon versions.
     Version,
     /// Stream events until interrupted.
     EventStream,
+}
+
+#[derive(Args, Debug, Clone, Copy)]
+struct Wait {
+    /// Wait for the run(s) to finish; exit 1 if any failed.
+    #[arg(short, long)]
+    wait: bool,
 }
 
 enum ClientError {
@@ -118,24 +192,79 @@ async fn events(conn: &mut Conn) -> Option<Event> {
     }
 }
 
+fn to_request(cmd: &MsgCmd) -> (Request, bool) {
+    let r = |repo: &String| repo.clone();
+    match cmd {
+        MsgCmd::Status => (Request::Status, false),
+        MsgCmd::Runs { host, repo, limit } => (
+            Request::Runs {
+                host: host.clone(),
+                repo: repo.clone(),
+                limit: Some(*limit),
+            },
+            false,
+        ),
+        MsgCmd::Log { run, .. } => (Request::Log { run: run.clone() }, false),
+        MsgCmd::Run { host, repo, wait } => (
+            Request::Run {
+                host: host.clone(),
+                repo: repo.clone(),
+            },
+            wait.wait,
+        ),
+        MsgCmd::Cancel { run } => (Request::Cancel { run: run.clone() }, false),
+        MsgCmd::Archives { repo } => (Request::Archives { repo: r(repo) }, false),
+        MsgCmd::Mounts => (Request::Mounts, false),
+        MsgCmd::Mount {
+            host,
+            repo,
+            archive,
+            duration,
+        } => (
+            Request::Mount {
+                host: host.clone(),
+                repo: r(repo),
+                archive: archive.clone(),
+                duration: duration.clone(),
+            },
+            false,
+        ),
+        MsgCmd::Unmount { host, repo } => (
+            Request::Unmount {
+                host: host.clone(),
+                repo: r(repo),
+            },
+            false,
+        ),
+        MsgCmd::Extend {
+            host,
+            repo,
+            duration,
+        } => (
+            Request::Extend {
+                host: host.clone(),
+                repo: r(repo),
+                duration: duration.clone(),
+            },
+            false,
+        ),
+        MsgCmd::Init { repo, wait } => (Request::Init { repo: r(repo) }, wait.wait),
+        MsgCmd::Prune { repo, wait } => (Request::Prune { repo: r(repo) }, wait.wait),
+        MsgCmd::Compact { repo, wait } => (Request::Compact { repo: r(repo) }, wait.wait),
+        MsgCmd::Check { repo, wait } => (Request::Check { repo: r(repo) }, wait.wait),
+        MsgCmd::Reindex { repo, wait } => (Request::Reindex { repo: repo.clone() }, wait.wait),
+        MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: r(repo) }, wait.wait),
+        MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: r(repo) }, wait.wait),
+        MsgCmd::Reload => (Request::Reload, false),
+        MsgCmd::SetupUrl => (Request::SetupUrl, false),
+        MsgCmd::Health => (Request::Health, false),
+        MsgCmd::Version => (Request::Version, false),
+        MsgCmd::EventStream => (Request::EventStream, false),
+    }
+}
+
 pub async fn main(args: MsgArgs) -> i32 {
-    let req = match &args.cmd {
-        MsgCmd::Status => Request::Status,
-        MsgCmd::Runs { host, repo, limit } => Request::Runs {
-            host: host.clone(),
-            repo: repo.clone(),
-            limit: Some(*limit),
-        },
-        MsgCmd::Log { run, .. } => Request::Log { run: run.clone() },
-        MsgCmd::Run { host, repo, .. } => Request::Run {
-            host: host.clone(),
-            repo: repo.clone(),
-        },
-        MsgCmd::Cancel { run } => Request::Cancel { run: run.clone() },
-        MsgCmd::Reload => Request::Reload,
-        MsgCmd::Version => Request::Version,
-        MsgCmd::EventStream => Request::EventStream,
-    };
+    let (req, wait) = to_request(&args.cmd);
     if args.print_request {
         println!("{}", serde_json::to_string(&req).expect("serializable"));
         return 0;
@@ -143,8 +272,21 @@ pub async fn main(args: MsgArgs) -> i32 {
     let result = match args.cmd {
         MsgCmd::EventStream => event_stream(args.json).await,
         MsgCmd::Log { run, follow: true } => follow_log(&run, args.json).await,
-        MsgCmd::Run { wait: true, .. } => run_and_wait(&req, args.json).await,
         MsgCmd::Version => version(args.json).await,
+        MsgCmd::Health => match request(&req).await {
+            Ok(_) => {
+                if !args.json {
+                    println!("healthy");
+                }
+                Ok(0)
+            }
+            Err(ClientError::Other(e)) => {
+                eprintln!("unhealthy: {e}");
+                Ok(EXIT_FAILED)
+            }
+            Err(e) => Err(e),
+        },
+        _ if wait => run_and_wait(&req, args.json).await,
         _ => match request(&req).await {
             Ok(resp) => {
                 if args.json {
@@ -311,11 +453,15 @@ fn ago(t: u64) -> String {
 }
 
 fn run_line(r: &RunInfo) -> String {
+    let what = if r.kind == "create" {
+        format!("{}/{}", r.host, r.repo)
+    } else {
+        format!("{} {}", r.kind, r.repo)
+    };
     let mut s = format!(
-        "{}  {}/{}  {}  started {}",
+        "{}  {}  {}  started {}",
         r.id,
-        r.host,
-        r.repo,
+        what,
         status_word(r.status),
         fmt_time(r.started)
     );
@@ -341,7 +487,43 @@ fn describe(ev: &Event) -> String {
         Event::ConfigReloaded => "config reloaded".into(),
         Event::ConfigRejected { error } => format!("config rejected:\n{error}"),
         Event::ShuttingDown => "daemon shutting down".into(),
+        Event::RepoFrozen { repo, reason } => format!("REPO FROZEN {repo}: {reason}"),
+        Event::RepoUnfrozen { repo } => format!("repo unfrozen {repo}"),
+        Event::MountStarted(m) => format!("mount started  {}", mount_line(m)),
+        Event::MountEnded(m) => format!("mount ended    {}", mount_line(m)),
     }
+}
+
+fn bytes(n: u64) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < units.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", units[i])
+    }
+}
+
+fn mount_line(m: &MountInfo) -> String {
+    let what = match &m.archive {
+        Some(a) => format!("{}::{a}", m.repo),
+        None => m.repo.clone(),
+    };
+    let left = m.expires_at.saturating_sub(now());
+    format!(
+        "{} on {}: {}  {}  ({} left, run {})",
+        what,
+        m.host,
+        m.client_path.as_deref().unwrap_or("-"),
+        if m.mounted { "mounted" } else { "mounting" },
+        humantime::format_duration(Duration::from_secs(left - left % 60)),
+        m.run
+    )
 }
 
 fn print_status(s: &Status) {
@@ -357,19 +539,76 @@ fn print_status(s: &Status) {
     if let Some(e) = &s.config_error {
         println!("\nCONFIG REJECTED (running the previous config):\n{e}");
     }
+    if s.setup_mode {
+        println!("\nweb UI in setup mode: `borg-cube msg setup-url` prints the URL");
+    }
+    for r in &s.repos {
+        if let Some(f) = &r.frozen {
+            println!(
+                "\nREPO {} FROZEN since {}: {}\n  after checking, run `borg-cube msg unfreeze {}`",
+                r.name,
+                fmt_time(f.at),
+                f.reason,
+                r.name
+            );
+        }
+    }
     for h in &s.hosts {
-        println!("\n{}", h.name);
+        let mut head = h.name.clone();
+        if let Some(e) = &h.unreachable {
+            head.push_str(&format!("  (unreachable: {e})"));
+        }
+        if let Some(t) = h.next_probe {
+            head.push_str(&format!("  next probe {}", fmt_time(t)));
+        }
+        println!("\n{head}");
         for t in &h.targets {
             let last = match t.last_success {
-                Some(ts) => format!("last success {} ({} ago)", fmt_time(ts), ago(ts)),
-                None => "no success since the daemon started".into(),
+                Some(ts) => format!("last success {} ago", ago(ts)),
+                None => "never backed up".into(),
             };
-            let running = t
-                .running
+            let mut extra = String::new();
+            if let Some(r) = &t.running {
+                extra.push_str(&format!("  running {r}"));
+            } else if t.due {
+                extra.push_str("  DUE");
+            } else if let Some(n) = t.next_due {
+                extra.push_str(&format!("  next {}", fmt_time(n)));
+            }
+            if let (Some(e), false) = (&t.last_error, t.running.is_some())
+                && t.last_attempt > t.last_success
+            {
+                extra.push_str(&format!("  last attempt failed: {e}"));
+            }
+            println!("  {:<20} {last}{extra}", t.repo);
+        }
+    }
+    if !s.repos.is_empty() {
+        println!("\nrepos:");
+        for r in &s.repos {
+            let check = match (r.last_check, r.last_check_ok) {
+                (Some(t), Some(true)) => format!("checked ok {} ago", ago(t)),
+                (Some(t), _) => format!("CHECK FAILED {} ago", ago(t)),
+                (None, _) => "never checked".into(),
+            };
+            let busy = r
+                .busy
                 .as_ref()
-                .map(|r| format!("  running {r}"))
+                .map(|b| format!("  busy: {b}"))
                 .unwrap_or_default();
-            println!("  {:<20} {last}{running}", t.repo);
+            println!(
+                "  {:<20} {:<28} {:>5} archives  {check}{}{busy}",
+                r.name,
+                r.location,
+                r.archives,
+                if r.frozen.is_some() { "  FROZEN" } else { "" }
+            );
+        }
+    }
+    if !s.mounts.is_empty() {
+        println!("\nmounts:");
+        for m in &s.mounts {
+            println!("  {}", mount_line(m));
         }
     }
     if !s.running.is_empty() {
@@ -396,5 +635,36 @@ fn print_human(resp: &Response) {
             }
         }
         Response::Started { runs } => println!("started {}", runs.join(", ")),
+        Response::Archives(list) => {
+            for a in list {
+                let size = a
+                    .stats
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "{:>8} files {:>12} original {:>12} deduplicated",
+                            s.nfiles,
+                            bytes(s.original_size),
+                            bytes(s.deduplicated_size)
+                        )
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{:<40} {:<26} {size}",
+                    a.name,
+                    a.start.as_deref().unwrap_or("")
+                );
+            }
+        }
+        Response::Mounts(list) => {
+            if list.is_empty() {
+                println!("no mounts");
+            }
+            for m in list {
+                println!("{}", mount_line(m));
+            }
+        }
+        Response::Mounted(m) => println!("{}", mount_line(m)),
+        Response::SetupUrl { url } => println!("{url}"),
     }
 }

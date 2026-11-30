@@ -2,8 +2,58 @@
 
 use serde::Deserialize;
 
-use super::{BorgBackend, CreateSpec, LogLine};
-use crate::ipc::{ArchiveStats, RunStatus};
+use super::{BorgBackend, CreateSpec, LOCK_WAIT_SECS, LogLine, MountSpec, host_archive_glob};
+use crate::config::Retention;
+use crate::ipc::{ArchiveInfo, ArchiveSizes, ArchiveStats, RunStatus};
+
+fn lock_wait() -> Vec<String> {
+    argv!["--lock-wait", LOCK_WAIT_SECS]
+}
+
+#[derive(Deserialize)]
+struct JsonArchive {
+    id: String,
+    name: String,
+    start: Option<String>,
+    end: Option<String>,
+    hostname: Option<String>,
+    stats: Option<JsonStats>,
+}
+
+#[derive(Deserialize)]
+struct JsonStats {
+    nfiles: u64,
+    original_size: u64,
+    compressed_size: u64,
+    deduplicated_size: u64,
+}
+
+#[derive(Deserialize)]
+struct JsonArchives {
+    archives: Vec<JsonArchive>,
+}
+
+fn parse_archives(stdout: &str) -> Result<Vec<ArchiveInfo>, String> {
+    let start = stdout.find('{').ok_or("no JSON in borg's output")?;
+    let a: JsonArchives =
+        serde_json::from_str(&stdout[start..]).map_err(|e| format!("borg's JSON: {e}"))?;
+    Ok(a.archives
+        .into_iter()
+        .map(|a| ArchiveInfo {
+            id: a.id,
+            name: a.name,
+            start: a.start,
+            end: a.end,
+            hostname: a.hostname,
+            stats: a.stats.map(|s| ArchiveSizes {
+                nfiles: s.nfiles,
+                original_size: s.original_size,
+                compressed_size: s.compressed_size,
+                deduplicated_size: s.deduplicated_size,
+            }),
+        })
+        .collect())
+}
 
 pub struct V1;
 
@@ -34,6 +84,10 @@ impl BorgBackend for V1 {
             a.push("--append-only".into());
         }
         a
+    }
+
+    fn serve_env(&self, _append_only: bool) -> Vec<(&'static str, &'static str)> {
+        Vec::new()
     }
 
     fn client_repo_url(&self, repo_path: &str) -> String {
@@ -69,12 +123,107 @@ impl BorgBackend for V1 {
             "300",
             "--exclude-caches",
         ];
+        a.extend(lock_wait());
         for x in spec.exclude {
             a.extend(argv!["--exclude", x]);
         }
         a.push(format!("::{}-{{now:%Y-%m-%dT%H:%M:%S}}", spec.host));
         a.extend(spec.sources.iter().cloned());
         a
+    }
+
+    fn mount_args(&self, spec: &MountSpec) -> Vec<String> {
+        let mut a = argv!["mount", "--foreground"];
+        if !spec.options.is_empty() {
+            a.extend(argv!["-o", spec.options.join(",")]);
+        }
+        a.push(match spec.archive {
+            Some(name) => format!("::{name}"),
+            None => "::".into(),
+        });
+        a.push(spec.mount_point.into());
+        a
+    }
+
+    fn init_args(&self) -> Vec<String> {
+        argv![
+            "init",
+            "--encryption",
+            "repokey-blake2",
+            "--make-parent-dirs",
+        ]
+    }
+
+    fn prune_args(&self, host: &str, keep: &Retention) -> Vec<String> {
+        let mut a = argv!["prune", "--log-json", "--list"];
+        a.extend(lock_wait());
+        a.extend(argv!["--glob-archives", host_archive_glob(host)]);
+        for (flag, n) in [
+            ("--keep-hourly", keep.hourly),
+            ("--keep-daily", keep.daily),
+            ("--keep-weekly", keep.weekly),
+            ("--keep-monthly", keep.monthly),
+            ("--keep-yearly", keep.yearly),
+        ] {
+            if n > 0 {
+                a.extend(argv![flag, n]);
+            }
+        }
+        a
+    }
+
+    fn compact_args(&self) -> Vec<String> {
+        let mut a = argv!["compact", "--log-json"];
+        a.extend(lock_wait());
+        a
+    }
+
+    fn check_args(&self) -> Vec<String> {
+        let mut a = argv!["check", "--log-json"];
+        a.extend(lock_wait());
+        a
+    }
+
+    fn list_args(&self) -> Vec<String> {
+        let mut a = argv!["list", "--json", "--log-json"];
+        a.extend(lock_wait());
+        a
+    }
+
+    fn info_args(&self) -> Vec<String> {
+        let mut a = argv!["info", "--json", "--log-json"];
+        a.extend(lock_wait());
+        a.extend(argv!["--glob-archives", "*"]);
+        a
+    }
+
+    fn break_lock_args(&self) -> Vec<String> {
+        argv!["break-lock"]
+    }
+
+    fn parse_list(&self, stdout: &str) -> Result<Vec<ArchiveInfo>, String> {
+        parse_archives(stdout)
+    }
+
+    fn parse_info(&self, stdout: &str) -> Result<Vec<ArchiveInfo>, String> {
+        parse_archives(stdout)
+    }
+
+    fn is_checkpoint(&self, name: &str) -> bool {
+        // "x.checkpoint" or "x.checkpoint.3"
+        match name.rsplit_once(".checkpoint") {
+            Some((_, rest)) => {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('.')
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }
+            None => false,
+        }
+    }
+
+    fn is_missing_repo_error(&self, message: &str) -> bool {
+        message.contains("does not exist") || message.contains("is not a valid repository")
     }
 
     fn parse_log_line(&self, line: &str) -> Option<LogLine> {
@@ -239,6 +388,75 @@ mod tests {
         assert_eq!(s.nfiles, 4);
         assert_eq!(s.original_size, 300010);
         assert_eq!(s.name, "laptop-2026-11-30T03:40:03");
+    }
+
+    #[test]
+    fn prune_args() {
+        let a = V1
+            .prune_args(
+                "laptop",
+                &Retention {
+                    hourly: 24,
+                    daily: 7,
+                    weekly: 0,
+                    monthly: 12,
+                    yearly: 5,
+                },
+            )
+            .join(" ");
+        assert!(
+            a.contains("--glob-archives laptop-????-??-??T??:??:??"),
+            "{a}"
+        );
+        assert!(a.contains("--keep-hourly 24 --keep-daily 7 --keep-monthly 12 --keep-yearly 5"));
+        assert!(!a.contains("weekly"));
+        assert!(a.contains("--lock-wait 120"));
+    }
+
+    #[test]
+    fn archive_lists() {
+        let list = r#"{"archives": [{"archive": "h-1", "barchive": "h-1", "id": "0ab6", "name": "h-1",
+            "start": "2026-11-30T08:20:16.000000", "time": "2026-11-30T08:20:16.000000"}],
+            "encryption": {"mode": "repokey-blake2"}, "repository": {"id": "r"}}"#;
+        let a = V1.parse_list(list).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "0ab6");
+        assert!(a[0].stats.is_none());
+        let info = r#"{"archives": [{"id": "0ab6", "name": "h-1", "start": "s", "end": "e",
+            "hostname": "laptop", "stats": {"compressed_size": 46, "deduplicated_size": 0,
+            "nfiles": 1, "original_size": 3}, "command_line": ["borg"]}]}"#;
+        let a = V1.parse_info(info).unwrap();
+        assert_eq!(a[0].stats.as_ref().unwrap().nfiles, 1);
+        assert_eq!(a[0].hostname.as_deref(), Some("laptop"));
+        assert!(V1.parse_list("nope").is_err());
+    }
+
+    #[test]
+    fn checkpoints() {
+        assert!(V1.is_checkpoint("laptop-2026-11-30T01:00:00.checkpoint"));
+        assert!(V1.is_checkpoint("laptop-2026-11-30T01:00:00.checkpoint.2"));
+        assert!(!V1.is_checkpoint("laptop-2026-11-30T01:00:00"));
+        assert!(!V1.is_checkpoint("x.checkpoint.y"));
+    }
+
+    #[test]
+    fn mount_args() {
+        let a = V1.mount_args(&MountSpec {
+            archive: Some("laptop-1"),
+            mount_point: "/home/me/borg-cube/laptop",
+            options: &["allow_other".into()],
+        });
+        assert_eq!(
+            a,
+            [
+                "mount",
+                "--foreground",
+                "-o",
+                "allow_other",
+                "::laptop-1",
+                "/home/me/borg-cube/laptop"
+            ]
+        );
     }
 
     #[test]

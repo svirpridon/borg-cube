@@ -25,9 +25,21 @@ pub type LogFn = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 /// so the client cannot change the restriction or drop append-only.
 pub fn serve_argv(repo: &Repo, backend: &dyn crate::borg::BorgBackend) -> Vec<String> {
     let args = backend.serve_args(&repo.serve_path(), repo.append_only);
+    // Environment the serve needs (borg 2's permissions). Passed with
+    // `env`, which also works on the far side of ssh.
+    let env: Vec<String> = backend
+        .serve_env(repo.append_only)
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
     match &repo.location {
         RepoLocation::Local { .. } => {
-            let mut v = vec![backend.server_binary().to_string()];
+            let mut v = Vec::new();
+            if !env.is_empty() {
+                v.push("env".to_string());
+                v.extend(env);
+            }
+            v.push(backend.server_binary().to_string());
             v.extend(args);
             v
         }
@@ -42,7 +54,12 @@ pub fn serve_argv(repo: &Repo, backend: &dyn crate::borg::BorgBackend) -> Vec<St
             v.extend(ssh::base_args(&t));
             v.push(t.destination());
             // ssh joins remote words into one string for the remote shell.
-            let mut remote = vec![r.borg_path.clone()];
+            let mut remote = Vec::new();
+            if !env.is_empty() {
+                remote.push("env".to_string());
+                remote.extend(env);
+            }
+            remote.push(r.borg_path.clone());
             remote.extend(args);
             v.push(shell::join(&remote));
             v

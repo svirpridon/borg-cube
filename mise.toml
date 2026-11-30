@@ -2,6 +2,6 @@
 # podman comes from the system package manager (it needs conmon, crun,
 # netavark and setuid newuidmap, which mise can't provide).
 [tools]
-rust = { version = "stable", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl" }
+rust = { version = "stable", components = "clippy,rustfmt" }
 borg = "1.4.5"          # client-side borg for the spike and local tests
 "conda:socat" = "1.8.1.3"

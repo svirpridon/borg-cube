@@ -22,10 +22,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
 # "15m", "4h" durations
 humantime = "2"
-# cron schedules (validated now, used by the scheduler in M5)
+# cron schedules
 croner = "5"
-
+# croner's time type; `Local` follows the container's TZ (already in the tree via croner)
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# run history, target state, archive index (bundled: no system libsqlite in the static build)
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+# kill(2) with SIGTERM/SIGINT for server-side borg; already in the tree via tokio
+libc = "0.2"
 [profile.release]
 lto = "thin"
 strip = true
 codegen-units = 1
+
