@@ -39,6 +39,7 @@ minijinja = { version = "3", default-features = false, features = ["builtins", "
 sha2 = "0.11"
 # passkey registration and login (pure Rust: RustCrypto underneath, no OpenSSL)
 webauthn-rs = { version = "0.6.2", default-features = false }
+shlex = "2"
 
 [profile.release]
 lto = "thin"
