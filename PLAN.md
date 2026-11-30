@@ -1,36 +1,61 @@
-# cube — plan
+# borg-cube — plan
 
 A small, config-file-driven borg backup system
-where **borg runs on the machine being backed up, but the repository and all
-repository credentials stay on the backup server.** The client is reached over
-SSH and talks to the repo only through a reverse-forwarded unix socket that
-exists for the length of one job.
+where **borg runs on the machine being backed up, but the repositories and
+all repository credentials stay on the backup server.** The client is reached
+over SSH and talks to a repo only through a reverse-forwarded unix socket that
+exists for the length of one job. Repos can be local to the server or on a
+remote borg host (e.g. rsync.net) that only the server can reach.
+
+Naming: the project, crate, binary, CLI and container image are all
+`borg-cube`. The GitHub repo will be renamed from `cube` to `borg-cube`;
+build as if that has already happened. The crate name `borg-cube` is free on
+crates.io; publishing it is undecided, but nothing should stop it.
 
 ## Goals
 
 - One TOML file defines everything: hosts, sources, repos, schedules,
   retention. No configuration through the UI.
+- **Built for its container.** Paths (state, repos, keys, config) are fixed
+  by the image, not configured; secrets (SSH keys, repo passphrases) arrive
+  as podman secrets. The config file only holds what really varies.
 - Clients hold **no credentials**: no SSH keys, no repo URL they can reach
   later, nothing on disk. (The repo passphrase is in client memory during a
-  run; that is unavoidable because borg encrypts where it runs.)
+  run or a mount; that is unavoidable because borg encrypts where it runs.)
+- **Several repos per host, local or remote.** A host can back up to a repo
+  on the borg-cube server and to an offsite repo (rsync.net) in the same
+  session. Each repo gets its own independent `create`.
 - Each host defines its own borg command prefix, e.g.
   `systemd-inhibit --what=sleep ... borg`, so machines that sleep stay awake
   for the run.
 - Sleepy machines: back up "when due and reachable", not "at 02:00 or fail".
-- A tiny web UI: status, logs, browse archives, download files. Browsing is
-  served from a SQLite index, never by calling borg live.
-- Backup and maintenance are split: create runs on the client; index, prune,
-  compact and check run locally on the server.
+- A tiny web UI: status, logs, archive lists, run now, mount. Archive lists
+  come from a small SQLite index, never from calling borg live.
+- **Every UI action is also a `borg-cube` command**, so everything can be
+  done from a shell (`podman exec`) or a script.
+- **Mount on the client, from the UI or the CLI:** runs `borg mount` on the
+  machine being backed up, through the tunnel, so the user can browse and
+  restore with their own file manager. This is the only way to get files
+  back; the web UI doesn't download files.
+- Shuts down cleanly when the container stops or the server reboots, and
+  reports its health to podman.
+- Backup and maintenance are split: create (and mount) run on the client;
+  archive listing, prune, compact and check run on the server, against local repos
+  directly and against remote repos over the server's own SSH.
 - Borg 1.4 and borg 2 both supported, chosen per repo.
-- Small container image and low idle memory.
+- Small container image and low idle memory, published to
+  `ghcr.io/<owner>/borg-cube` by GitHub Actions.
 
 ## Non-goals (for v1)
 
 - Configuring through the UI, multiple users, roles.
 - Pull-over-sshfs, agents, or anything that needs a daemon on the client.
 - Multiple sources from different hosts in one archive.
-- Repos on a third machine (possible later: the server-side socket can be
-  connected to `ssh repohost borg serve` instead of a local `borg serve`).
+- Replicating one repo to another (rsync of a repo dir, `borg2 transfer`
+  as sync). Offsite copies are separate repos with their own creates.
+- Mounting archives on the borg-cube server; mounts happen on the client.
+- Downloading files from the web UI, browsing file trees in it, or indexing
+  archive contents. The client mount covers browsing and restore.
 
 ## Prior art (checked 2026-11)
 
@@ -43,69 +68,93 @@ exists for the length of one job.
   but it uses rsync and isn't borg. Rejected because there's no client-side
   encryption or borg dedup, and its config is Perl.
 - Borg web UIs (borg-ui, Borgitory, borgmatic UIs): none does pull through a
-  tunnel; they browse archives through FUSE mounts, not an index.
+  tunnel; they browse archives through FUSE mounts on the server, not an
+  index.
 
 ## Architecture
 
 ```
  backup server (container)                            client (sleepy laptop)
- ┌──────────────────────────────────┐                 ┌──────────────────────────────┐
- │ cube daemon (Rust)               │   ssh (server's │                              │
- │  ├ scheduler (due + reachable)   │   key → client) │  sshd                        │
- │  ├ runner ──────────── ControlMaster ─────────────▶│   │                          │
- │  │   └ job socket listener       │                 │   ├ -R  /tmp/cube.X/s.sock   │
- │  │       └ borg serve / borg2    │◀── forwarded ───│   │      ▲                   │
- │  │         serve (restricted)    │    unix socket  │   │      │ socat/python relay│
- │  │                               │                 │   │      │ (BORG_RSH)        │
- │  ├ maintenance (prune/compact/   │                 │   └ <borg_command> create    │
- │  │   check, local borg)          │                 │     e.g. systemd-inhibit ... │
- │  ├ indexer → SQLite              │                 │          borg create ...     │
- │  └ web UI (read-mostly)          │                 └──────────────────────────────┘
- │ /srv/borg/<host>  (repos)        │
- └──────────────────────────────────┘
+ ┌──────────────────────────────────┐                 ┌────────────────────────────────┐
+ │ borg-cube daemon (Rust)          │   ssh (server's │                                │
+ │  ├ scheduler (due + reachable)   │   key → client) │  sshd                          │
+ │  ├ runner ──────────── ControlMaster ─────────────▶│   │                            │
+ │  │   └ job socket listener       │                 │   ├ -R /tmp/borg-cube.X/s.sock │
+ │  │       ├ borg serve (local     │◀── forwarded ───│   │      ▲                     │
+ │  │       │   repo, restricted)   │    unix socket  │   │      │ socat/python relay  │
+ │  │       └ ssh → offsite         │                 │   │      │ (BORG_RSH)          │
+ │  │           borg serve ─────────┼──┐              │   ├ <borg_command> create      │
+ │  ├ maintenance (prune/compact/   │  │              │   │  e.g. systemd-inhibit ...  │
+ │  │   check; local or over ssh)   │  │              │   │       borg create ...      │
+ │  ├ archive list → SQLite         │  │              │   └ <mount_command> mount      │
+ │  └ web UI + CLI control socket   │  │              │       (on demand: UI or CLI)   │
+ │ /srv/borg/<repo> (local repos)   │  │              │                                │
+ └──────────────────────────────────┘  │              └────────────────────────────────┘
+                                       │  ssh (same server key)
+                                       ▼
+                           ┌────────────────────────┐
+                           │ offsite (rsync.net)    │
+                           │ borg14 serve           │
+                           │ borg/<repo>  (repos)   │
+                           └────────────────────────┘
 ```
 
 ### The tunnel, exactly
 
-Per job:
+A **job** is one (host, repo) target: a create, or a mount. A host session
+opens one master connection and runs its due creates one after another over
+it (see "Several repos per host").
 
 1. **Open a master connection:**
-   `ssh -M -S $RUNTIME/ctl-<job> -o ControlPersist=no -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes -o BatchMode=yes user@client`
-   The tool owns this ssh config (known_hosts file, identity file); it does not
-   use `~/.ssh/config`.
+   `ssh -M -S $RUNTIME/ctl-<session> -o ControlPersist=no -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes -o BatchMode=yes user@client`
+   The tool owns this ssh config; it does not use `~/.ssh/config`. Host
+   keys come from the TOML (see "Host keys"), so the command also carries
+   `-o HostKeyAlias=borg-cube.host.<name> -o UserKnownHostsFile=$RUNTIME/known_hosts
+   -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes`.
 2. **Preflight over the master:** `uname`, `<borg_command> --version`, find a
-   relay (`socat`, else `python3`, else `nc -U`), `mktemp -d /tmp/cube.XXXXXX`
-   (mode 0700). Refuse a client borg whose major version differs from the
-   repo's `borg_version`.
+   relay (`socat`, else `python3`, else `nc -U`), `mktemp -d
+   /tmp/borg-cube.XXXXXX` (mode 0700). Refuse a client borg whose major
+   version differs from the repo's `borg_version`. **Sweep leftovers** from
+   an earlier job that died without teardown: `/tmp/borg-cube.*` dirs owned
+   by this user, and a stale FUSE mount at the host's `mount_point`.
 3. **Server-side listener (in the daemon, no socat):** a unix socket at
    `$RUNTIME/job-<id>.sock` (mode 0600). On each accept, spawn the right
-   server for the repo's version, restricted to that one repo, and splice the
-   socket to its stdin/stdout:
-   - borg 1: `borg serve --restrict-to-repository <path> [--append-only]`
-   - borg 2: `borg2 serve --restrict-to-repository <path>`, plus whatever
-     borg 2 offers in place of append-only (see "Borg 1 vs 2").
+   server for the repo, restricted to that one repo, and splice the socket
+   to its stdin/stdout:
+   - local repo, borg 1: `borg serve --restrict-to-repository <path> [--append-only]`
+   - local repo, borg 2: `borg2 serve --restrict-to-repository <path>`, plus
+     whatever borg 2 offers in place of append-only (see "Borg 1 vs 2").
+   - **remote repo:** `ssh -i $RUNTIME/ssh-key -o UserKnownHostsFile=$RUNTIME/known_hosts
+     -o HostKeyAlias=borg-cube.repo.<name> -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=15 user@repohost <borg_path> serve
+     --restrict-to-repository <path> [--append-only]`. The daemon builds this
+     command, so the client can't change the restriction or drop
+     append-only.
 
    Accept only while the job is running.
 4. **Add the forward:**
    `ssh -S ctl -O forward -R <clientdir>/s.sock:$RUNTIME/job-<id>.sock user@client`
    (adding it after `mktemp` gets around the "-R needs the directory to exist
    first" ordering problem).
-5. **Run the backup:** `ssh -S ctl user@client sh -s` with a bootstrap script
+5. **Run the job:** `ssh -S ctl user@client sh -s` with a bootstrap script
    fed on **stdin**, so nothing secret is on any command line:
    ```sh
    set -eu
+   echo "borg-cube-pid $$"               # lets the daemon signal borg at shutdown
    export BORG_PASSPHRASE='...'          # only in this process's env
    export BORG_RSH="sh -c 'exec socat - UNIX-CONNECT:<clientdir>/s.sock' relay"
-   export BORG_REPO='ssh://cube<repo_path>'
+   export BORG_REPO='ssh://borg-cube/<repo path as the serve side sees it>'
    exec <borg_command...> create <version-specific args> <sources> <excludes>
    ```
    `sh -c '…' relay` discards the `host borg serve …` arguments borg appends to
-   `BORG_RSH`. The hostname in the URL is a dummy. The `create` arguments come
-   from the backend for the repo's borg version (`--json --log-json
-   --progress`, checkpointing, compression).
+   `BORG_RSH`. The hostname in the URL is a dummy; the path must match what
+   the serve side's `--restrict-to-repository` allows (for rsync.net, a path
+   relative to the account's home: verify at M3). The `create` arguments
+   come from the backend for the repo's borg version (`--json --log-json
+   --progress`, checkpointing, compression). A mount job runs `mount`
+   instead (see "Mounting on the client").
 6. **Teardown (always, including on cancel):** cancel the forward, `rm -rf`
-   the client dir, close the master, stop the listener, kill any `borg serve`
-   that is left.
+   the client dir, close the master (after the session's last job), stop the
+   listener, kill any `borg serve` or remote `ssh` that is left.
 
 Notes:
 - `/proc/<pid>/environ` is readable only by the same user and root, so an
@@ -116,9 +165,86 @@ Notes:
 - The socket dir is 0700 and owned by the ssh user, so other local users can't
   reach the repo. Root on the client can, during the run; that's inherent.
 - With borg 1, `--append-only` on the serve side means a compromised client
-  can add archives but can't delete history. Server-local prune still works
-  because it doesn't go through `borg serve`. **Append-only is on by
-  default**; a repo can set `append_only = false`.
+  can add archives but can't delete history. Server-side prune still works
+  because it doesn't go through the job's `borg serve`. **Append-only is on
+  by default**; a repo can set `append_only = false`.
+
+### Remote repos (rsync.net)
+
+- A repo is **local** (at `/srv/borg/<repo>`) unless it has `remote = {
+  user, host, port, path, borg_path }`. Remote repos are reached only by the
+  server, with the same `borg-cube-ssh-key` it uses to log in to clients.
+  Clients never see the private key or the remote hostname. (A second key
+  was considered and dropped: both would live in the same container and
+  process, so splitting them contains nothing.)
+- Everything the server does to a local repo it also does to a remote one,
+  over SSH: `init`, the tamper check, prune, compact, check and archive
+  listing. The backend passes `BORG_RSH` (key + known_hosts) and
+  `--remote-path <borg_path>`, and this lives in `src/borg/` like all other
+  borg arguments.
+- Preflight for a remote repo also runs `<borg_path> --version` on the repo
+  host and refuses a major-version mismatch.
+- rsync.net ships several borg binaries; `borg_path` picks one (e.g.
+  `borg14`, verify the name at M3). Check that its `serve` supports
+  `--restrict-to-repository` and `--append-only` as expected.
+- `check` reads the whole repo over the WAN; remote repos still default to
+  weekly, like local ones. A repo can change `check_schedule`.
+- Threat note: the server's SSH key can prune, so whoever owns the
+  borg-cube server can destroy the offsite copy. If rsync.net allows it,
+  restrict the key's entry there (e.g. `command=`/`restrict`) as far as
+  borg's needs permit. rsync.net's ZFS snapshots
+  are the defence for that; document turning them on.
+
+### Several repos per host
+
+- A host lists `repos = ["laptop", "laptop-offsite"]`. Each (host, repo) is a
+  **target** with its own `last_success`, so a failed offsite run doesn't
+  hide a good local one, and the other way round.
+- When any target is due and the host is reachable, the session runs every
+  due target **in the listed order** over one master connection, with a new
+  listener and forward per target. A failure in one target doesn't skip the
+  next.
+- The client reads its files once per repo. Borg keeps a separate chunk cache
+  per repo id, so the two don't fight.
+- Prune, compact and the archive-list update for each repo run **after the client session
+  closes**, so a laptop can go back to sleep as soon as its creates are done.
+- Schedule is per host for now. A per-target `schedule` (e.g. offsite daily,
+  local hourly) is an easy later addition.
+
+### Mounting on the client
+
+- **Mount** is in the UI per (host, repo) and per archive, and in the CLI
+  as `borg-cube msg mount <host> <repo> [<archive>]`. Either starts a
+  long-lived mount job: same master connection,
+  listener and forward as a create; the bootstrap runs
+  `exec <mount_command...> mount --foreground <version-specific args> <repo or archive> <mount_point>`.
+- `mount_point` is per host and absolute (default
+  `<home of ssh.user>/borg-cube`); the bootstrap creates `<mount_point>/<repo>`
+  and removes it if empty after unmount. `mount_command` defaults to
+  `borg_command`, so the sleep inhibitor also holds while mounted; a host can
+  override it.
+- `--foreground` ties the mount's lifetime to the SSH session: if the link
+  drops, the daemon stops or the laptop sleeps, borg exits and the FUSE mount
+  goes away. Teardown also runs `fusermount -u` (or `fusermount3`), and the
+  next preflight sweeps anything left behind. Verify at M7 that borg
+  unmounts cleanly when its repo connection dies.
+- A mount ends on **Unmount**, on cancel, at daemon shutdown, or after
+  `mount_max` (default `4h`; `borg-cube msg extend` or the UI adds time; shown as
+  a countdown).
+- **Locking:** a mount holds the daemon's per-repo mutex, so scheduled
+  creates and maintenance for that repo wait (and show "waiting: mounted").
+  Verify whether borg itself holds the repo lock while mounted; either way
+  the mutex keeps the daemon from colliding with it.
+- **Security:** the passphrase stays in client memory for the whole mount,
+  which is longer than a create. Borg 1's `serve` has no read-only mode, so
+  the mount's tunnel is append-only like a create's, and the tamper check
+  runs after a mount job too. For borg 2, use a read-only permission if
+  2.x has one (verify).
+- **Client requirements** (checked in preflight): `/dev/fuse` usable by the
+  login user, borg built with FUSE support (llfuse/pyfuse3), `fusermount` or
+  `fusermount3`. In user + sudo mode the mount is owned by root: pass
+  `-o allow_other` and document `user_allow_other` in `/etc/fuse.conf`, or
+  `-o uid=<user>`.
 
 ### Client login modes
 
@@ -147,37 +273,43 @@ all three cases. Only `ssh.user` and `borg_command` differ.
 | Operation | Runs on | How |
 |---|---|---|
 | `create` | client | through the tunnel |
-| `init` / `repo-create` | server | local (repokey mode) |
-| index archive | server | local, list the archive as JSON lines |
-| prune / compact | server | local, after create, under the repo lock |
-| check | server | local, on its own schedule |
-| download file/dir | server | local `extract --stdout` / `export-tar` |
-| migrate 1 → 2 | server | local `borg2 transfer`, when you choose to |
+| `mount` | client | through the tunnel, on demand (UI or CLI) |
+| `init` / `repo-create` | server | local, or over the server's SSH for remote repos (repokey mode) |
+| list archives | server | `list --json` / `repo-list --json` into SQLite |
+| prune / compact | server | after the client session, under the repo lock |
+| check | server | on its own schedule |
+| migrate 1 → 2 | server | `borg2 transfer`, when you choose to |
 | restore to client (v2) | client | through the tunnel, `extract` |
 
-- **One repo per host** (recommended default). Several clients writing to one
-  repo force borg's chunk cache to resync every run and fight over the lock.
-- **Per-repo mutex in the daemon:** create, prune, compact, check and index of
-  a repo never overlap. Also pass `--lock-wait` to borg as a second line of
-  defence.
+"Server" means the server's own borg, against the local path or over SSH to
+the remote repo host.
+
+- **One repo per host per location** (recommended default). Several clients
+  writing to one repo force borg's chunk cache to resync every run and fight
+  over the lock.
+- **Per-repo mutex in the daemon:** create, mount, prune, compact, check and
+  archive listing of a repo never overlap. Also pass `--lock-wait` to borg as a second
+  line of defence.
 - **SQLite is a cache; the repo is the truth.** After every create and prune,
-  reconcile: list the repo's archives; index the new ones, and drop rows for
-  archives that are gone. A `cube reindex` command rebuilds everything.
-- **Tamper check (append-only repos).** In borg 1, a client's delete in an
-  append-only repo is held back rather than refused, and a later server-side
-  prune or compact makes it permanent. So after every client job, before any
-  maintenance, compare the repo's archive list with the index. If an archive
-  is missing that cube didn't prune itself, **freeze the repo**: no prune,
-  compact or check; show a red banner in the UI with the missing archives and
-  the last client run; log loudly. `cube unfreeze <repo>` clears it, after a
-  human has looked (the borg docs explain how to roll back the repo's
-  transaction log). Do the same check for borg 2 once its equivalent is known.
+  reconcile: list the repo's archives; add rows for new ones, and drop rows
+  for archives that are gone. A `borg-cube msg reindex` command rebuilds everything.
+- **Tamper check (append-only repos, local and remote).** In borg 1, a
+  client's delete in an append-only repo is held back rather than refused,
+  and a later server-side prune or compact makes it permanent. So after every
+  client job (create or mount), before any maintenance, compare the repo's
+  archive list with the index. If an archive is missing that borg-cube didn't
+  prune itself, **freeze the repo**: no prune, compact or check; show a red
+  banner in the UI with the missing archives and the last client job; log
+  loudly. `borg-cube msg unfreeze <repo>` clears it, after a human has looked
+  (the borg docs explain how to roll back the repo's transaction log). Do
+  the same check for borg 2 once its equivalent is known.
 
 ### Borg 1 vs 2
 
 All borg invocation goes through one trait, `BorgBackend`, with `V1` and `V2`
 implementations. Nothing outside `src/borg/` builds borg arguments or parses
-borg output.
+borg output. The backend also takes the repo location (local path, or remote
+with key, known_hosts and `borg_path`).
 
 | Concern | Borg 1.4 | Borg 2 (beta; re-check at M1) |
 |---|---|---|
@@ -185,96 +317,183 @@ borg output.
 | Repo selection | `BORG_REPO` / `REPO::ARCHIVE` | `BORG_REPO` / `-r REPO`, no `::` |
 | Create repo | `init -e repokey-blake2` | `repo-create -e repokey-blake2-chacha20-poly1305` (verify) |
 | Archive identity | unique name | name is a series, archives identified by id: index by id |
-| List archives / contents | `list --json` / `list --json-lines ::A` | `repo-list --json` / `list --json-lines A` (verify) |
+| List archives | `list --json` (+ `info --json` for stats) | `repo-list --json` (verify) |
 | Append-only | `serve --append-only` | append-only was reworked: verify what 2.x offers (e.g. repo permissions) before M2 |
 | Space reclaim | `prune` then `compact` | `prune`/`delete` only mark; `compact` frees space |
+| Mount | `mount --foreground REPO[::A] MP` | `mount --foreground -r REPO [-a A] MP` (verify) |
 
 Rule: **don't use borg 2 for real data until it's final.** Ship the V2
 backend behind the per-repo setting, tested in CI, so switching later is a
-config change plus `borg2 transfer`.
+config change plus `borg2 transfer`. rsync.net must offer a borg 2 binary
+before a remote repo can use `borg_version = 2`.
 
-## Configuration (example)
+## Configuration
+
+The config file is `/etc/borg-cube/config.toml`. It holds only what varies
+between installs. Everything else is either fixed by the container (see
+"Container layout") or has a built-in default.
+
+### Example
 
 ```toml
-[server]
-state_dir   = "/var/lib/cube"            # sqlite, logs, runtime sockets
-ssh_key     = "/etc/cube/id_ed25519"     # server → clients
-known_hosts = "/etc/cube/known_hosts"
+# Applied to every host, in addition to the host's own `exclude`.
+# (Top-level keys must come before the first [table] in TOML.)
+exclude = [
+  "/home/*/.cache",
+  "/var/cache",
+  "/var/tmp",
+  "*.tmp",
+]
 
-[server.web]
-listen = "0.0.0.0:8484"                     # behind a TLS reverse proxy
-origin = "https://backup.example.com"       # what the browser sees; sets the RP ID
+[web]
+origin = "https://backup.example.com"       # required: what the browser sees; sets the RP ID
 
-[[server.web.passkeys]]                     # paste from the setup page; none = setup mode
+[[web.passkeys]]                            # paste from the setup page; none = setup mode
 name          = "yubikey-5c"
 credential_id = "base64url…"
 public_key    = "base64url-COSE…"           # public half only; not a secret
 
-[defaults]
-borg_command = ["borg"]
-relay        = "auto"                      # auto | socat | python3 | nc
-compression  = "zstd,6"
-append_only  = true
-
-[defaults.schedule]
-every       = "24h"
-window      = "00:00-23:59"
-probe_every = "15m"
-
-[defaults.retention]
-daily   = 7
-weekly  = 4
-monthly = 12
-
-[repos.laptop]
-path            = "/srv/borg/laptop"
-borg_version    = 1                         # 1 | 2
-passphrase_file = "/etc/cube/secrets/laptop"   # 0600, never inline
+[repos.laptop]                              # local: /srv/borg/laptop
+                                            # passphrase: secret borg-cube-passphrase-laptop
+[repos.laptop-offsite]                      # remote, reached only by the server
+remote = { user = "zh1234", host = "zh1234.rsync.net", path = "borg/laptop", borg_path = "borg14",
+           host_key = "ssh-ed25519 AAAAC3Nza…" }   # check against rsync.net's published fingerprints
 
 [repos.desktop]
-path            = "/srv/borg/desktop"
-borg_version    = 1
-passphrase_file = "/etc/cube/secrets/desktop"
 
 [hosts.desktop]                             # plain-user mode: my own files, no root
-repo         = "desktop"
-ssh          = { user = "me", host = "desktop.lan" }
-borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=cube", "--why=backup", "borg"]
+repos        = ["desktop"]
+ssh          = { user = "me", host = "desktop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=borg-cube", "--why=backup", "borg"]
 sources      = ["/home/me"]
 
-[hosts.laptop]                              # user + sudo mode
-repo        = "laptop"
-ssh         = { user = "backup", host = "laptop.lan", port = 22 }
-wake_on_lan = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }  # optional
+[hosts.laptop]                              # user + sudo mode, local + offsite
+repos    = ["laptop", "laptop-offsite"]     # run in this order
+ssh      = { user = "backup", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+schedule = "0 */2 * * *"                    # every 2 hours instead of hourly
 borg_command = [
   "systemd-inhibit",
   "--what=sleep:idle:handle-lid-switch",
-  "--who=cube",
+  "--who=borg-cube",
   "--why=backup in progress",
   "--mode=block",
   "sudo", "--preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO",
   "borg",
 ]
-sources   = ["/home", "/etc"]
-exclude   = ["/home/*/.cache", "*.tmp"]
-pre_hook  = []                              # optional commands run on the client
-post_hook = []
-
-[hosts.laptop.schedule]                     # optional per-host override
-every = "12h"
+sources     = ["/home", "/etc"]
+exclude     = ["/home/*/Downloads"]         # added to the global list
+mount_point = "/home/me/borg-cube"          # needs -o allow_other via sudo (see mounting)
 ```
 
-Validation is strict (`#[serde(deny_unknown_fields)]`): unknown keys are
-errors, paths are absolute, every host's repo exists, durations parse.
-Host tables inherit from `[defaults]`; a host's value replaces the default and
-is not merged with it. `cube check-config` prints the resolved config.
+### Optional keys and their defaults
+
+A `[defaults]` table can override any of the per-host or per-repo defaults
+below for all hosts or repos. A host's or repo's own value then replaces the
+default (it is not merged), **except `exclude`**: the top-level list always
+applies, and a host's list is added to it.
+
+| Where | Key | Default |
+|---|---|---|
+| host | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines") |
+| host | `probe_every` | `"15m"` |
+| host | `borg_command` | `["borg"]` |
+| host | `mount_command` | same as `borg_command` |
+| host | `relay` | `"auto"` (`socat`, `python3`, `nc`) |
+| host | `mount_point` | `<home of ssh.user>/borg-cube` |
+| host | `mount_max` | `"4h"` |
+| host | `exclude`, `pre_hook`, `post_hook` | `[]` |
+| host | `ssh.port` | `22` |
+| host | `wake_on_lan` | none (`{ mac, broadcast }`) |
+| repo | `borg_version` | `1` |
+| repo | `append_only` | `true` |
+| repo | `compression` | `"zstd,6"` |
+| repo | `retention` | `{ hourly = 24, daily = 7, weekly = 4, monthly = 12, yearly = 5 }` |
+| repo | `check_schedule` | `"0 3 * * 0"` (weekly), local and remote |
+| repo | `remote.port` | `22` |
+
+Retention and compression are per repo, so an offsite repo can keep more or
+less than the local one. Retention maps straight to `prune --keep-hourly …
+--keep-yearly`.
+
+### Validation
+
+Strict (`#[serde(deny_unknown_fields)]`):
+- unknown keys are errors;
+- sources, `mount_point`, and excludes with a leading `/` are absolute;
+- every host's repos exist;
+- every host's `ssh` and every remote repo has a `host_key` (one OpenSSH
+  public key line, or a list of them); a missing one is an error that
+  suggests `borg-cube keyscan <hostname>`;
+- cron expressions and durations parse;
+- repo names match `[a-z0-9-]+`, because they name secrets and directories.
+
+At startup the daemon also checks that every secret it needs exists: one
+passphrase per repo, and the SSH key. For a missing one it prints the
+`podman secret create` command that makes it. `borg-cube validate --print` prints the resolved config.
+
+### Secrets
+
+Secrets are podman secrets, mounted as files (podman's default
+`type=mount`; docker compose and Kubernetes secrets work the same way):
+
+| Secret | Contents | Needed |
+|---|---|---|
+| `borg-cube-ssh-key` | private key the server uses for clients and remote repo hosts | always |
+| `borg-cube-passphrase-<repo>` | repo passphrase | one per repo |
+
+```sh
+podman secret create borg-cube-passphrase-laptop ./laptop.pass
+podman run --secret borg-cube-passphrase-laptop --secret borg-cube-ssh-key …
+```
+
+- **Files, not env vars.** An env var on the daemon is inherited by every
+  process it starts (`ssh`, `borg serve`, hooks) unless each spawn scrubs
+  it, and it shows in `/proc/1/environ`. A file is read only when needed and
+  handed to borg only in the one process that uses it.
+- The daemon reads secrets from `/run/secrets/<name>`. ssh refuses a key
+  file that others can read, and secret mounts are often `0444`, so at
+  startup the daemon copies the SSH key into its runtime dir (tmpfs,
+  `0600`). Passphrases are read into memory at job time, not copied.
+- The public half (`borg-cube ssh-pubkey`, also shown in the UI) goes into
+  clients' `authorized_keys` and into rsync.net.
+- Secrets are never logged and never in argv; tests assert both.
+
+### Host keys
+
+The server verifies every machine it connects to (clients and remote repo
+hosts) against keys in the TOML. There is no trust-on-first-use.
+
+- Each host's `ssh` table and each remote repo's `remote` table has
+  `host_key`: an OpenSSH public key line (`ssh-ed25519 AAAA…`), or a list of
+  them if the machine has several key types or a key is being rotated.
+- At startup and on reload, the daemon writes `$RUNTIME/known_hosts` with
+  one entry per name, under an alias: `borg-cube.host.<name>` or
+  `borg-cube.repo.<name>`. ssh is run with `HostKeyAlias` set to that alias,
+  so a changed DNS name, IP or port doesn't matter, and one machine's key
+  can't vouch for another.
+- A mismatch fails the job with "host key changed for <name>" and the
+  target shows red. Nothing is learned or updated automatically.
+- `borg-cube keyscan <hostname> [--port N]` runs `ssh-keyscan` and prints
+  the `host_key = …` line with its fingerprints, to check against the
+  machine (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) or against
+  rsync.net's published fingerprints before pasting.
 
 ## Sleepy machines
 
-- A host is **due** when `now - last_success >= every` and we're inside
-  `window`.
+- Schedules are **cron expressions** (5 fields, in the container's `TZ`,
+  default UTC). A cron time is the time a backup *becomes due*, not a time it
+  must run at: a target is **due** when its most recent fire time is later
+  than its `last_success`. So a laptop asleep at 02:00 is due from 02:00
+  until a backup succeeds, and several missed fire times give one backup,
+  not a burst of them. A host is due when any of its targets is.
+- Cron fields limit when a target *becomes* due, not when it may run:
+  with `"0 9-18 * * 1-5"`, a laptop that sleeps from 17:30 is still due at
+  18:00 and backs up when it wakes at 22:00. A separate "only run between"
+  window is not in v1; add it if that turns out to matter.
+- `check_schedule` works the same way for each repo's `borg check`.
 - While due: every `probe_every`, optionally send WoL and wait, then
-  `ssh -o ConnectTimeout=5 ... true`. On success, run. On failure, stay due.
+  `ssh -o ConnectTimeout=5 ... true`. On success, run the due targets. On
+  failure, stay due.
 - `systemd-inhibit --mode=block` stops logind-initiated sleep (idle, lid,
   suspend key). It does not stop a forced suspend or a battery-critical
   shutdown. Those just drop the connection: `ServerAliveInterval` notices it,
@@ -284,53 +503,58 @@ is not merged with it. `cube check-config` prints the resolved config.
   inhibitor over a non-graphical ssh session (polkit action
   `org.freedesktop.login1.inhibit-block-sleep`). If not, ship a polkit rule in
   the docs, or put `sudo` before `systemd-inhibit`.
-- Possible later addition: the UI shows "overdue N days" per host, and a
+- Possible later addition: the UI shows "overdue N days" per target, and a
   notification goes out when that crosses a threshold.
 
-## SQLite index
+## SQLite
 
 ```sql
-archives(id, repo, borg_version, borg_id UNIQUE, name, start, end, hostname,
-         nfiles, original_size, compressed_size, deduplicated_size, indexed_at)
-names(id, name UNIQUE)                       -- interned path components
-dirs(id, parent_id, name_id, UNIQUE(parent_id, name_id))
-entries(archive_id, dir_id, name_id, type, mode, uid, gid, user, grp,
-        size, mtime, PRIMARY KEY(archive_id, dir_id, name_id)) WITHOUT ROWID
-runs(id, host, kind, started, ended, status, exit_code, log_path, stats_json)
-host_state(host, last_attempt, last_success, last_error)
+archives(id, repo, borg_id, name, start, end, hostname, nfiles,
+         original_size, compressed_size, deduplicated_size,
+         UNIQUE(repo, borg_id))
+runs(id, host, repo, kind, started, ended, status, exit_code, log_path, stats_json)
+                                     -- kind: create | mount | prune | compact | check | list
+target_state(host, repo, last_attempt, last_success, last_error,
+             PRIMARY KEY(host, repo))
+repo_state(repo PRIMARY KEY, frozen_at, frozen_reason)
+mounts(run_id PRIMARY KEY, host, repo, archive, client_path, expires_at)
+passkey_counters(credential_id PRIMARY KEY, sign_count)
+web_sessions(id_hash PRIMARY KEY, created, last_seen)
 ```
 
-- Archives are keyed by borg's archive id, not name, so borg 2's name series
+- One row per archive; no file-level index. Browsing files is what the
+  client mount is for.
+- Archives are keyed by `(repo, borg_id)`, not name, so borg 2's name series
   work unchanged.
-- Interning directories and names keeps a row at ~30–50 bytes. 1M files × 30
-  archives comes to about 1–2 GB, which is fine; add a `index_keep = N` option
-  to index only the newest N archives per repo if it isn't.
-- Directory listing is one indexed query on `(archive_id, dir_id)`.
-- Search: an optional FTS5 table over `names`, later.
-- WAL mode; the indexer writes in one transaction per archive, so the UI never
-  sees half an archive. Parse borg's JSON lines in a streaming way, never
-  buffering a whole archive listing.
+- Stats for a new archive come from `create --json`; `reindex` fills them
+  with `info --json` for archives it didn't create.
+- WAL mode. The database is small (thousands of rows), so no size options
+  are needed.
 
 ## Web UI (tiny)
 
 Server-rendered HTML with htmx (vendored, embedded in the binary); no SPA, no
 JS build step.
 
-- **Dashboard:** hosts with last success, next due, current run and live log
-  tail (server-sent events), plus a "run now" button.
+- **Dashboard:** hosts, each with its targets (local / offsite): last
+  success, next due, current run and live log tail (server-sent events),
+  plus "run now". Active mounts with their countdown.
 - **Runs:** history and full logs.
-- **Browse:** repo → archive → directory tree; file metadata; download a file
-  (`extract --stdout`) or a directory as tar (`export-tar`), streamed.
-- **Read-only apart from "run now", "cancel" and "unfreeze".** It never
-  edits config.
+- **Archives:** repo → archive list (time, size, file count), from SQLite.
+- **Mount:** "Mount on <host>" per (host, repo) and per archive; "Unmount"
+  and "Extend" on an active mount. Shows the client path to open.
+- **Read-only apart from "run now", "cancel", "mount", "unmount", "extend"
+  and "unfreeze".** It never edits config.
+- Each of these is a call to the same daemon API the CLI uses (see "CLI");
+  the web layer adds auth and HTML, nothing else.
 
 ### Auth: passkeys only, no passwords
 
-The UI can download every backed-up file, so every page except the login and
-setup pages requires a session. A reverse proxy is assumed for TLS, **not**
+The UI can mount any archive on a client and shows run logs (file names),
+so every page except the login and setup pages requires a session. A reverse proxy is assumed for TLS, **not**
 for auth.
 
-- **Passkeys are in the TOML** (`[[server.web.passkeys]]`): name, credential
+- **Passkeys are in the TOML** (`[[web.passkeys]]`): name, credential
   ID, COSE public key. All of these are public, so the config file stays
   secret-free. The sign counter, for hardware keys that keep one, is stored
   in SQLite keyed by credential ID. Synced passkeys always report 0, and that
@@ -343,14 +567,15 @@ for auth.
   - The token only allows registering a passkey. It is not a login. It's
     valid until a passkey is in the config, at most 60 minutes, and a restart
     issues a new one.
-  - After registration, the page shows the `[[server.web.passkeys]]` snippet
-    to paste into the config, then `cube reload` (or SIGHUP, or restart).
-    While at least one passkey is configured, `/setup` doesn't exist.
+  - After registration, the page shows the `[[web.passkeys]]` snippet
+    to paste into the config; saving the file is enough, because the
+    config reloads on save. While at least one passkey is configured, `/setup` doesn't
+    exist.
 - **Adding more passkeys later:** a logged-in session can register another
   and gets a snippet the same way.
 - **Recovery:** delete all passkeys from the TOML and restart; the server is
   back in setup mode with a fresh token in the log.
-- **Origin:** `server.web.origin` is required and explicit (it sets the RP
+- **Origin:** `web.origin` is required and explicit (it sets the RP
   ID). Don't derive it from `Host` / `X-Forwarded-*` headers. WebAuthn needs
   HTTPS or `localhost`; for plain-HTTP access on a LAN, document the
   `ssh -L 8484:localhost:8484` route.
@@ -358,16 +583,111 @@ for auth.
   SameSite=Strict`), stored server-side in SQLite, with idle and absolute
   expiry. State-changing actions are POST-only, and the server checks that
   `Origin` equals the configured origin.
-- **Library:** `webauthn-rs`. Verify at M5 that its credential type can be
+- **Library:** `webauthn-rs`. Verify at M6 that its credential type can be
   built from, and written as, the three TOML fields. If not, store its
   serialized form in one `passkey = "…"` string field instead.
 
+## CLI
+
+Modelled on niri (`niri msg`, `niri validate`) and noctalia (`noctalia msg
+<command>`): a few top-level commands that work on their own, and
+**everything that talks to the running daemon under `borg-cube msg`**.
+Inside the container: `podman exec borg-cube borg-cube msg status`.
+
+### Top-level commands (no daemon needed)
+
+| Command | Does |
+|---|---|
+| `borg-cube daemon` | the container's main process |
+| `borg-cube validate [--print]` | parse and validate the config, print errors; `--print` shows the resolved config |
+| `borg-cube keyscan <hostname> [--port N]` | print a `host_key = …` line with fingerprints |
+| `borg-cube ssh-pubkey` | the public key to install on clients and rsync.net |
+| `borg-cube msg …` | talk to the running daemon (below) |
+
+### `borg-cube msg <command>`
+
+Flat, kebab-case commands, as in noctalia; `borg-cube msg --help` lists
+them all.
+
+| Command | Does |
+|---|---|
+| `status` | hosts, targets, last success, next due, running jobs, mounts, frozen repos, config errors |
+| `runs [--host H] [--repo R] [-n N]` | run history |
+| `log <run> [-f]` | a run's log; `-f` follows a running one |
+| `archives <repo>` | the repo's archives, from SQLite |
+| `mounts` | active mounts and time left |
+| `run <host> [<repo>]` | start a session now, for all of the host's targets or one |
+| `cancel <run>` | cancel a running job, with full teardown |
+| `mount <host> <repo> [<archive>] [--for 2h]` | mount on the client; returns once mounted and prints the client path |
+| `unmount <host> <repo>` | end a mount |
+| `extend <host> <repo> [--for 1h]` | add time to a mount |
+| `prune <repo>`, `compact <repo>`, `check <repo>` | maintenance now |
+| `reindex [<repo>]` | rebuild archive rows from the repo |
+| `unfreeze <repo>` | clear a tamper freeze, after a human has looked |
+| `break-lock <repo>` | `borg break-lock`; refused while borg-cube itself holds the repo |
+| `reload` | re-read the config now (it also reloads on save, and on SIGHUP) |
+| `setup-url` | reprint the passkey setup URL (setup mode only) |
+| `health` | liveness probe; exit 0 or 1 (the container `HEALTHCHECK`) |
+| `version` | CLI and daemon versions; warns if they differ |
+| `event-stream` | stream events until interrupted (see below) |
+
+Global flags, as in niri:
+- `--json`: print the daemon's reply as JSON. **JSON is the stable
+  interface; human-readable output may change.** JSON follows niri's
+  rules: existing fields and variants are never renamed, non-optional
+  fields are never removed, new ones can appear, and clients must ignore
+  what they don't know.
+- `--print-request`: print the JSON request instead of sending it, so
+  scripts can talk to the socket directly.
+
+Exit codes: 0 ok, 1 the request failed, 2 usage error, 3 daemon not
+running.
+
+### Protocol
+
+- Unix socket at `$BORG_CUBE_SOCKET`, default
+  `/run/borg-cube/control.sock`, mode `0600`. When the socket is missing,
+  the CLI says so plainly ("borg-cube daemon is not running at …") and
+  exits 3.
+- One line of JSON in, one line of JSON out, wrapped as `{"Ok": …}` or
+  `{"Err": "…"}`. Requests are an enum, e.g. `{"Mount":{"host":"laptop",
+  "repo":"laptop","archive":null,"for":"2h"}}`.
+- **`event-stream`** keeps the connection open. It sends the full current
+  state first, then events as they happen (run started, log line, run
+  finished, mount started or ended, repo frozen, config reloaded or
+  rejected). A client never needs to poll. `log -f` and the web UI's
+  server-sent events are both built on it.
+- The request, reply and event types live in one module (`src/ipc.rs`) and
+  are the only contract between the CLI, the web UI and the daemon. They
+  could become a separate `borg-cube-ipc` crate later, like `niri-ipc`.
+- No auth on the socket: whoever can `podman exec` into the container
+  already controls it.
+- **Everything goes through the daemon.** There is no "do it directly"
+  mode: the daemon owns the per-repo mutexes, the SSH sessions and the
+  mounts, and a second process doing borg work would bypass them.
+- The only UI action with no `msg` equivalent is registering a passkey,
+  which needs a browser.
+
+### Config live reload
+
+Like niri, the daemon **reloads the config when the file is saved**. It
+checks the file's mtime every 2 s (no inotify crate). An explicit `msg
+reload` or SIGHUP also reloads it.
+- A config that fails to parse or validate is **rejected and the running
+  config stays in effect**. The error is logged, shown as a banner in the
+  UI and in `msg status`, and sent as an event. Fix the file, save, and it
+  loads.
+- A reload doesn't interrupt running jobs or mounts. Changes apply to the
+  next job. A host or repo removed from the config keeps its running job
+  until that job ends.
+- Bind-mount the `/etc/borg-cube` directory, not the single file: editors
+  save by writing a new file and renaming it, and a single-file bind mount
+  keeps showing the old one.
+
 ## Tech choices (decided)
 
-- **Rust, stable toolchain, one binary** (`cube`), with subcommands:
-  `daemon`, `run <host>`, `prune <repo>`, `index`, `reindex`,
-  `check-config`, `status`. The CLI subcommands talk to a running daemon over
-  a local unix socket, or do the work directly when no daemon is running.
+- **Rust, stable toolchain, one crate and binary, both `borg-cube`**, with
+  the subcommands listed under "CLI".
 - **Crates:**
   - async and processes: `tokio`
   - web: `axum`, plus `tokio-stream` for server-sent events
@@ -376,14 +696,17 @@ for auth.
   - config: `serde` + `toml`
   - CLI: `clap`
   - logging: `tracing`
-  - durations: `humantime`
+  - durations: `humantime` (`probe_every`, `mount_max`)
+  - cron: `croner` (parses `schedule` / `check_schedule` and gives the
+    previous and next fire time; brings in `chrono`, whose `Local` follows
+    the container's `TZ`)
   - unix permissions and signals: `nix`
   - passkeys: `webauthn-rs`
   - randomness: `getrandom` (setup token, session IDs)
 
   Keep this list short; justify any addition.
-- **Build:** static musl binary (`x86_64-unknown-linux-musl`, and
-  `aarch64` if wanted).
+- **Build:** static musl binary (`x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`).
 - **Config:** TOML (see above).
 
 ## Container
@@ -398,80 +721,223 @@ A multi-stage `Dockerfile`:
    source (needs gcc, musl-dev, openssl-dev, lz4-dev, zstd-dev,
    xxhash-dev, acl-dev, pkgconf). Pin the exact beta.
 3. **Final `alpine:3.xx` (pinned):**
-   - packages: `borgbackup` (1.4.x, from apk), `openssh-client`, the borg 2
+   - packages: `borgbackup` (1.4.x, from apk), `openssh-client` (ssh,
+     ssh-keyscan), `tzdata`, `tini`, the borg 2
      runtime libs (openssl, lz4-libs, zstd-libs, xxhash, acl-libs)
    - copy in `/opt/borg2` and symlink `/usr/local/bin/borg2`
-   - copy in `/usr/local/bin/cube`
-   - no socat needed on the server.
+   - copy in `/usr/local/bin/borg-cube`
+   - `ENTRYPOINT ["/sbin/tini", "--", "borg-cube"]`, `CMD ["daemon"]`,
+     `STOPSIGNAL SIGTERM`, and the `HEALTHCHECK` below.
+   - no socat and no FUSE needed on the server (mounts happen on clients).
 
 Borg's official standalone binaries are built for glibc and won't run on
-Alpine, so borg 2 is built from source. Record the actual image size at M6
+Alpine, so borg 2 is built from source. Record the actual image size at M8
 (estimate: ~110–130 MB, almost all borg + Python). A build argument
 `WITH_BORG2=0` gives a smaller image with borg 1 only.
 
-Volumes: `/etc/cube` (config, keys, secrets; read-only), `/var/lib/cube`
-(state), `/srv/borg` (repos).
+### Container layout (fixed; not in the config)
+
+| Path / port | What | Provided by |
+|---|---|---|
+| `/etc/borg-cube/` | `config.toml` | directory bind mount, read-only (a directory, so live reload sees edits) |
+| `/run/secrets/borg-cube-*` | SSH keys, passphrases (see "Secrets") | podman secrets |
+| `/var/lib/borg-cube` | SQLite, run logs | volume |
+| `/run/borg-cube` | runtime: control socket, job and ControlMaster sockets, copied key, generated known_hosts | tmpfs |
+| `/srv/borg/<repo>` | local repos | volume |
+| `8484/tcp` | web UI (plain HTTP, behind a TLS reverse proxy) | `-p` |
+| `TZ` env | timezone for cron schedules | `-e TZ=…`, default UTC |
+| hostname `borg-cube` | fixed, so borg can recognise its own stale locks after a crash | `--hostname borg-cube` |
+
+These are constants in `src/paths.rs`. One env var, `BORG_CUBE_ROOT`,
+re-roots all of them for tests and local development; it is not a user
+setting.
+
+### Shutdown, restart and health
+
+**PID 1.** `tini` runs as PID 1 and starts `borg-cube daemon`. It forwards
+signals and reaps orphans: `borg serve`, `ssh` and borg's own children can
+outlive their parent, and a Rust daemon as PID 1 would leave them as
+zombies. This works the same with or without `podman run --init`.
+
+**SIGTERM or SIGINT** (`podman stop`, or the host rebooting and systemd
+stopping the container) starts a graceful shutdown:
+1. Stop the scheduler and refuse new jobs; the CLI and UI get "shutting
+   down".
+2. Running creates: send SIGINT to the client's borg (its pid is the one the
+   bootstrap printed before `exec`), so it can save a checkpoint (verify the
+   1.4 behaviour at M1). Wait up to 20 s.
+3. Mounts: `fusermount -u` on the client, then let `borg mount` exit.
+4. Server-side prune, compact and check: SIGTERM. Borg's repo transactions
+   roll back an unfinished commit. Don't start new ones.
+5. Run every job's normal teardown: forward, client dir, master, listener,
+   `borg serve`, remote `ssh`. Record the runs as "interrupted: shutdown".
+6. Close the control socket and web server, checkpoint the SQLite WAL, and
+   exit 0.
+
+The whole sequence is capped at 45 s; after that, exit anyway. podman's
+default stop timeout of 10 s is too short, so the examples set it to 60 s:
+`--stop-timeout 60` with `podman run`, `stop_grace_period: 60s` in compose,
+and in a Quadlet `.container` unit `PodmanArgs=--stop-timeout=60` plus
+`TimeoutStopSec=70` in `[Service]`. The examples also set a restart policy
+(`Restart=always` / `--restart unless-stopped`).
+
+**SIGHUP** reloads the config, like `borg-cube msg reload`.
+
+**After a hard kill** (SIGKILL, power loss), on the next start:
+- runs still marked running become "interrupted";
+- the runtime tmpfs is empty, so there are no stale sockets;
+- client leftovers are swept by the next preflight on each client;
+- stale borg locks in local repos: the fixed hostname lets borg recognise
+  its own lock and check whether its pid is alive (verify at M2 that pid
+  reuse after a container restart can't make a stale lock look live);
+- a lock borg can't clear (e.g. on rsync.net) makes `--lock-wait` time out:
+  the run fails with "repo locked", `status` and the UI show it, and
+  `borg-cube msg break-lock <repo>` clears it after a human checks.
+
+**Healthcheck.**
+`HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 CMD ["borg-cube", "msg", "health"]`
+- `msg health` asks the daemon over the control socket (no curl in the
+  image, and it works in setup mode). Healthy means the daemon answers,
+  the scheduler loop has ticked in the last 2 minutes, SQLite accepts a
+  write, and the web listener is bound.
+- It checks liveness only. An unreachable host, a failed backup or a frozen
+  repo don't make the container unhealthy, because restarting it wouldn't
+  fix them; they show in `status` and the UI.
+- `podman build` in OCI format drops `HEALTHCHECK`. CI builds with buildx;
+  check at M8 that `podman inspect` of the published image shows it. The
+  Quadlet example also sets `HealthCmd=borg-cube msg health` and
+  `HealthOnFailure=kill`, so it doesn't depend on the image format.
+
+## CI and publishing (GitHub Actions)
+
+- **`.github/workflows/ci.yml`**, on pull requests and pushes to `main`:
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`; the compose integration suite once it exists; and an image
+  build without pushing.
+- **`.github/workflows/image.yml`**, on pushes to `main` and `v*` tags:
+  - Build `linux/amd64` and `linux/arm64` on **native runners**
+    (`ubuntu-24.04`, `ubuntu-24.04-arm`), push each by digest, then merge
+    them into one manifest list. This avoids QEMU, which would make the Rust
+    and borg 2 source builds very slow.
+  - Image: `ghcr.io/<owner>/borg-cube`. The name is written out, not taken
+    from `github.repository`, so it is the same before and after the repo
+    rename.
+  - Auth: the workflow's `GITHUB_TOKEN` with `permissions: packages: write`
+    (plus `id-token: write` and `attestations: write` for provenance). No
+    other secrets.
+  - Tags (via `docker/metadata-action`): `v1.2.3` → `1.2.3`, `1.2`, `latest`;
+    `main` → `edge` and `sha-<short>`. Pull requests never push.
+  - OCI labels: `org.opencontainers.image.source` (links the package to the
+    repo), version, revision. Build provenance attestation.
+  - Build cache: `cache-to/cache-from type=gha`, per arch.
+- Third-party actions pinned by commit SHA; Dependabot for `github-actions`,
+  `cargo` and the Dockerfile's base images.
+- One-time manual step (document it): a new GHCR package starts private; set
+  it to public in the package settings after the first push if wanted.
+- crates.io: not published for now. `Cargo.toml` uses `name = "borg-cube"`
+  and complete metadata, so publishing later is just `cargo publish`.
 
 ## Code layout
 
 ```
+Cargo.toml           name = "borg-cube"
 src/
   main.rs            CLI (clap) → subcommands
   config.rs          TOML model, defaults inheritance, validation
-  borg/mod.rs        BorgBackend trait, version detection
+  borg/mod.rs        BorgBackend trait, version detection, repo location
   borg/v1.rs         borg 1.4 args + output parsing
   borg/v2.rs         borg 2 args + output parsing
-  ssh.rs             ControlMaster session: open, exec, forward, close
-  tunnel.rs          per-job unix listener, spawns + splices `serve`
+  ssh.rs             ControlMaster session: open, exec, forward, close;
+                     known_hosts generated from the TOML host keys
+  tunnel.rs          per-job unix listener, spawns + splices local `serve`
+                     or `ssh repohost serve`
   bootstrap.rs       client-side `sh -s` script builder (secret-safe)
-  runner.rs          one backup job end to end, with guaranteed teardown
-  maint.rs           prune / compact / check, local
+  runner.rs          one host session: its due creates, guaranteed teardown
+  mount.rs           client mount jobs: start, extend, unmount, timeout
+  maint.rs           prune / compact / check, local or remote
   locks.rs           per-repo async mutex
-  index/             streaming list parser → SQLite, reconcile
+  index.rs           archive list → SQLite, reconcile
   db.rs              schema, migrations, queries
-  sched.rs           due / window / probe / WoL
-  web/               axum routes, templates, SSE log tail, downloads
-tests/integration/   docker compose server + client(s)
+  sched.rs           cron due-ness / probe / WoL
+  paths.rs           fixed container paths (re-rooted by BORG_CUBE_ROOT in tests)
+  secrets.rs         reads /run/secrets, copies SSH keys to the runtime dir
+  ipc.rs             request / reply / event types: the only CLI–web–daemon contract
+  control.rs         control socket server, event-stream fan-out
+  daemon.rs          startup recovery, signals, graceful shutdown, health,
+                     config live reload
+  web/               axum routes, templates, SSE log tail
+tests/integration/   docker compose: server, client(s), fake offsite repo host
+.github/workflows/   ci.yml, image.yml
+.github/dependabot.yml
 ```
 
 ## Milestones
 
 | # | Deliverable | Done when |
 |---|---|---|
-| M0 | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4 | `borg create` from a client into a server repo works; the client has no key; the passphrase doesn't show in `ps` |
-| M1 | Cargo project, config model + validation, `BorgBackend` V1, `cube run <host>`: ControlMaster, preflight, listener, forward, create, teardown, logs to file | Backs up a real host; Ctrl-C cleans up on both ends |
-| M2 | Repo ops: `init`, per-repo lock, prune + compact after create, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
-| M3 | SQLite index + reconcile; `cube index/reindex` | Index matches the repo after create and prune; indexes 1M entries in under a minute |
-| M4 | Daemon scheduler: due/window/probe/WoL, retries, `host_state` | A sleeping host gets backed up within one probe interval of waking |
-| M5 | Web UI, passkey auth, setup mode, `cube reload` | Browse and download work for an archive with more than 1M files without slowness; first start under podman → token in the log → passkey registered → login works |
-| M6 | Container (Dockerfile above), compose/podman example, install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit) | A fresh install from the README works; image size recorded |
-| M7 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
-| M8 (later) | Restore to client through the tunnel; notifications (webhook/ntfy) | — |
+| M0 | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
+| M1 | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
+| M2 | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
+| M3 | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
+| M4 | Archive list in SQLite + reconcile; `archives`, `reindex` | The archive rows match the repo after create and prune, for local and remote repos |
+| M5 | Daemon scheduler: per-target cron due-ness, probe, WoL, retries, `target_state` | A sleeping host gets backed up within one probe interval of waking |
+| M6 | Web UI on top of `event-stream` and the same requests, passkey auth, setup mode, config live reload, `msg setup-url` | Every UI action goes through the same control API as its CLI command; first start under podman → token in the log → passkey registered → login works |
+| M7 | Client mounts: `mount.rs`, `msg mount` / `unmount` / `extend` / `mounts`, UI buttons, `mount_max`, preflight FUSE checks, stale-mount sweep | Mount from the UI shows the archive on the client in all three login modes; unmount, timeout, a dropped link and daemon shutdown each leave no mount, socket or dir behind; a create waits while the repo is mounted |
+| M8 | Container (Dockerfile above, tini, healthcheck), `image.yml` publishing to GHCR (amd64 + arm64), Dependabot, compose and Quadlet examples (stop timeout, restart, health), install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit, FUSE), rsync.net setup docs | A `v0.1.0` tag publishes a multi-arch image to `ghcr.io/<owner>/borg-cube`; a fresh install from the README using that image works; `podman stop` and a host reboot during a create and during a mount leave both ends clean; podman shows the container healthy; image size recorded |
+| M9 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
+| M10 (later) | Restore to client through the tunnel; notifications (webhook/ntfy); per-target schedules | — |
 
 ## Test strategy
 
-- **Unit:** config validation and defaults inheritance; command and bootstrap
-  building (assert that no secret is in any argv); due-ness logic; JSON-lines
-  parser for both borg versions (fixture files); index reconcile.
-- **Integration:** docker compose with `server` and `client` containers
-  (client runs sshd + borg + socat; one client per borg version).
-  - Full backup.
+- **Unit:** config validation and defaults inheritance (local vs remote
+  repos, `repos` lists, global + host excludes added together, retention
+  defaults); command and bootstrap building (assert that no secret is in
+  any argv or log line, and that no remote host or private key appears in
+  anything sent to a client); cron due-ness per target (missed fire times
+  while asleep give one run, `TZ` and DST changes); missing-secret errors;
+  known_hosts generation (aliases, key lists); archive-list parser for both
+  borg versions (fixture files); reconcile; CLI argument parsing and exit
+  codes.
+- **Integration:** docker compose with `server`, `client` and `offsite`
+  containers (client runs sshd + borg + socat + FUSE; offsite runs sshd +
+  borg and stands in for rsync.net; one client per borg version). CI runs the
+  client with `--device /dev/fuse --cap-add SYS_ADMIN`.
+  - Full backup, to a local repo and to the offsite repo in one session.
+  - The offsite target failing (offsite container stopped) still records the
+    local target as successful.
   - Interrupted backup: kill the ssh link, then resume.
-  - Prune + reindex.
-  - Append-only (borg 1): a client-initiated `borg delete` through the
-    tunnel doesn't remove the archive, the tamper check freezes the repo, and
-    a later prune refuses to run.
+  - Prune + reindex, local and remote.
+  - Host keys: a wrong or missing `host_key` refuses the connection, for a
+    client and for the offsite host.
+  - Shutdown: SIGTERM during a create and during a mount cleans up both
+    ends and marks the runs interrupted; SIGKILL, then restart, recovers
+    (runs marked interrupted, stale lock handled, next run succeeds).
+  - `borg-cube msg health` passes on a running daemon and fails when the
+    scheduler is stalled (test hook).
+  - The integration suite drives everything through `borg-cube msg --json`.
+  - Live reload: saving a valid change applies it without touching running
+    jobs; saving an invalid one keeps the old config and reports the error.
+  - IPC compatibility: replies with unknown fields and variants parse
+    (fixture), so an older CLI keeps working against a newer daemon.
+  - Append-only (borg 1), local and remote: a client-initiated `borg delete`
+    through the tunnel doesn't remove the archive, the tamper check freezes
+    the repo, and a later prune refuses to run.
   - All three login modes: root, user + sudo, plain user (where unreadable
     files give "succeeded with warnings").
+  - Mount: files are readable at the mount point; unmount, `mount_max`, a
+    killed ssh link and daemon shutdown all clean up; a scheduled create
+    waits for the mount to end.
   - Auth: every route except login/setup needs a session; the setup token
     stops working once a passkey is configured, and after it expires; a POST
     with the wrong `Origin` is rejected. Use a software authenticator (e.g.
     `webauthn-rs`'s test authenticator) so CI needs no browser.
-  - Another local user on the client can't connect to the socket.
-  - The passphrase isn't visible in `ps` on either side.
-  - Cleanup leaves no sockets or dirs behind.
+  - Another local user on the client can't connect to the socket or read
+    the mount.
+  - The passphrase isn't visible in `ps` on any of the three machines.
+  - Cleanup leaves no sockets, dirs or mounts behind.
 - **Manual:** a real laptop with `systemd-inhibit`; check
-  `systemd-inhibit --list` during a run.
+  `systemd-inhibit --list` during a run and during a mount. A real rsync.net
+  account for M3.
 
 ## Decisions
 
@@ -488,5 +954,47 @@ Made:
 7. Web UI auth: passkeys only, public halves in the TOML, a one-time setup
    token in the console log; no passwords. A reverse proxy is assumed for
    TLS, not for auth.
+8. Remote repos (rsync.net) are in v1. The server's listener connects to
+   `ssh repohost borg serve`; clients never learn the remote host or key.
+9. Offsite copies are independent repos: the client runs one `create` per
+   repo in the same session. No repo-to-repo replication.
+10. `borg mount` from the UI runs **on the client** through the tunnel, tied
+    to the SSH session, with a maximum duration. No FUSE on the server.
+11. Name: `borg-cube` for the crate, binary, CLI, paths and image.
+12. GitHub Actions publish `ghcr.io/<owner>/borg-cube` for amd64 + arm64:
+    `edge` from `main`, semver tags and `latest` from `v*` tags. PRs build
+    only.
+13. The binary is built for its container: paths are fixed, not
+    configured. The config holds `web.origin`, passkeys, repos, hosts and
+    the global exclude list.
+14. Schedules are cron expressions, meaning "becomes due at", so missed
+    times are caught up once when the host is reachable. Default hourly.
+15. A global `exclude` list applies to every host; host excludes add to it.
+16. Default retention per repo: 24 hourly, 7 daily, 4 weekly, 12 monthly,
+    5 yearly.
+17. Secrets (the SSH key, one passphrase per repo) are podman secrets
+    mounted as files under `/run/secrets`, not env vars.
+18. One SSH key for clients and remote repo hosts. A separate repo key
+    would share the container, process and secret store with the client
+    key, so it adds setup without containing a compromise.
+19. No file downloads, file-tree browsing or content index. SQLite keeps one
+    row per archive; restore is through the client mount.
+20. Every UI action is also a CLI command. The CLI always goes through the
+    daemon's control socket; there is no direct mode.
+21. Host keys for clients and remote repo hosts are in the TOML (`host_key`),
+    enforced with `HostKeyAlias` and `StrictHostKeyChecking=yes`. No
+    trust-on-first-use.
+22. `check` is weekly by default for local and remote repos.
+23. Graceful shutdown on SIGTERM/SIGINT within 45 s, `tini` as PID 1, a
+    60 s stop timeout in the examples, and a fixed container hostname.
+24. Container healthcheck: `borg-cube msg health`, liveness only.
+25. CLI modelled on niri and noctalia: top-level `daemon`, `validate`,
+    `keyscan`, `ssh-pubkey`; everything that talks to the daemon under
+    `borg-cube msg <kebab-case-command>`. One-line JSON over a unix socket,
+    `--json` as the stable output, `--print-request`, an `event-stream`
+    that the web UI also uses, and `msg version` warning on a mismatch.
+26. The config reloads when the file is saved. An invalid config is
+    rejected and the previous one keeps running, with the error shown in
+    the log, the UI and `msg status`.
 
 Still open: none.
