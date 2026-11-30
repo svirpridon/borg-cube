@@ -16,8 +16,8 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-use crate::config::{self, Config, RepoLocation};
-use crate::db::Db;
+use crate::config::{self, Config, Host, RepoLocation};
+use crate::db::{Db, TargetState};
 use crate::hostkeys;
 use crate::ipc::{
     Event, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunStatus, Status,
@@ -191,32 +191,8 @@ impl Daemon {
                     name: h.name.clone(),
                     next_probe: hs.map(|s| s.next_probe).filter(|t| *t > 0),
                     unreachable: hs.and_then(|s| s.unreachable.clone()),
-                    targets: h
-                        .repos
-                        .iter()
-                        .map(|repo| {
-                            let ts = targets
-                                .get(&(h.name.clone(), repo.clone()))
-                                .cloned()
-                                .unwrap_or_default();
-                            TargetStatus {
-                                repo: repo.clone(),
-                                due: sched::target_due(h.schedule_for(repo), now, ts.last_success),
-                                next_due: sched::next_fire(h.schedule_for(repo), now),
-                                last_success: ts.last_success,
-                                last_attempt: ts.last_attempt,
-                                last_error: ts.last_error,
-                                running: running
-                                    .iter()
-                                    .find(|r| {
-                                        r.host == h.name
-                                            && &r.repo == repo
-                                            && r.kind == "create"
-                                            && r.status == RunStatus::Running
-                                    })
-                                    .map(|r| r.id.clone()),
-                            }
-                        })
+                    targets: (h.repos.iter())
+                        .map(|repo| target_status(h, repo, &targets, &running, now))
                         .collect(),
                 }
             })
@@ -854,6 +830,36 @@ impl Daemon {
     }
 }
 
+/// One (host, repo) target's line in `status`.
+fn target_status(
+    h: &Host,
+    repo: &str,
+    targets: &HashMap<(String, String), TargetState>,
+    running: &[RunInfo],
+    now: u64,
+) -> TargetStatus {
+    let ts = (targets.get(&(h.name.clone(), repo.to_string())))
+        .cloned()
+        .unwrap_or_default();
+    let schedule = h.schedule_for(repo);
+    TargetStatus {
+        repo: repo.into(),
+        due: sched::target_due(schedule, now, ts.last_success),
+        next_due: sched::next_fire(schedule, now),
+        last_success: ts.last_success,
+        last_attempt: ts.last_attempt,
+        last_error: ts.last_error,
+        running: (running.iter())
+            .find(|r| {
+                r.host == h.name
+                    && r.repo == repo
+                    && r.kind == "create"
+                    && r.status == RunStatus::Running
+            })
+            .map(|r| r.id.clone()),
+    }
+}
+
 fn write_known_hosts(cfg: &Config) -> Result<(), String> {
     let p = paths::known_hosts();
     std::fs::write(&p, hostkeys::known_hosts(cfg)).map_err(|e| format!("{}: {e}", p.display()))
@@ -883,6 +889,34 @@ async fn watch_config(d: Arc<Daemon>) {
     }
 }
 
+/// Before the daemon starts: the runtime dir, the SSH key, known_hosts,
+/// the database (marking runs a crash left behind) and the control socket.
+fn prepare(cfg: &Config) -> Result<(UnixListener, Db), String> {
+    secrets::ensure_private_dir(&paths::runtime_dir())?;
+    secrets::install_ssh_key(&paths::ssh_key())?;
+    write_known_hosts(cfg)?;
+    for dir in [paths::logs_dir(), paths::state_dir().join("borg")] {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let db = Db::open(&paths::state_dir().join("borg-cube.db"))?;
+    let n = db.interrupt_unfinished(now())?;
+    if n > 0 {
+        warn!("{n} run(s) were still running when the daemon last stopped: marked interrupted");
+    }
+    let sock = paths::control_socket();
+    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        return Err(format!(
+            "another daemon is already listening on {}",
+            sock.display()
+        ));
+    }
+    let _ = std::fs::remove_file(&sock);
+    let l = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", sock.display()))?;
+    Ok((l, db))
+}
+
 /// `borg-cube daemon`. Returns the process exit code.
 pub async fn run() -> i32 {
     let cfg = match config::load(&paths::config_file()) {
@@ -898,32 +932,7 @@ pub async fn run() -> i32 {
         return 2;
     }
 
-    let setup = (|| -> Result<(UnixListener, Db), String> {
-        secrets::ensure_private_dir(&paths::runtime_dir())?;
-        secrets::install_ssh_key(&paths::ssh_key())?;
-        write_known_hosts(&cfg)?;
-        for dir in [paths::logs_dir(), paths::state_dir().join("borg")] {
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let db = Db::open(&paths::state_dir().join("borg-cube.db"))?;
-        let n = db.interrupt_unfinished(now())?;
-        if n > 0 {
-            warn!("{n} run(s) were still running when the daemon last stopped: marked interrupted");
-        }
-        let sock = paths::control_socket();
-        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            return Err(format!(
-                "another daemon is already listening on {}",
-                sock.display()
-            ));
-        }
-        let _ = std::fs::remove_file(&sock);
-        let l = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
-        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", sock.display()))?;
-        Ok((l, db))
-    })();
-    let (listener, db) = match setup {
+    let (listener, db) = match prepare(&cfg) {
         Ok(l) => l,
         Err(e) => {
             error!("{e}");

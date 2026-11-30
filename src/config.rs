@@ -415,107 +415,104 @@ impl Config {
     /// What spans several values; every problem, each as "key: message".
     fn check(&self) -> Vec<String> {
         let mut err = Vec::new();
-        let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
-
         for (name, r) in &self.repos {
-            let key = format!("repos.{name}");
-            if let Some(e) = check_name(name) {
-                add(key.clone(), e);
-            }
-            if let RepoLocation::Remote(rem) = &r.location
-                && rem.host_keys.is_empty()
-            {
-                add(format!("{key}.remote.host_key"), keyscan_hint(&rem.host));
-            }
-            if r.retention.hourly
-                + r.retention.daily
-                + r.retention.weekly
-                + r.retention.monthly
-                + r.retention.yearly
-                == 0
-            {
-                add(
-                    format!("{key}.retention"),
-                    "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly"
-                        .into(),
-                );
-            }
-            if let Some(from) = &r.migrate_from {
-                let key = format!("{key}.migrate_from");
-                if r.borg_version != 2 {
-                    add(
-                        key.clone(),
-                        "only a borg 2 repo can be migrated into".into(),
-                    );
-                }
-                match self.repos.get(from) {
-                    None => add(key, format!("{from:?} is not a repo in the config")),
-                    Some(f) if f.borg_version != 1 => {
-                        add(key, format!("{from} must be a borg 1 repo"))
-                    }
-                    Some(f) => {
-                        if matches!(f.location, RepoLocation::Remote(_))
-                            && matches!(r.location, RepoLocation::Remote(_))
-                        {
-                            add(key, "at most one of the two repos can be remote".into());
-                        }
-                    }
-                }
-            }
+            self.check_repo(&mut err, name, r);
         }
-
         for (name, h) in &self.hosts {
-            let key = format!("hosts.{name}");
-            if let Some(e) = check_name(name) {
-                add(key.clone(), e);
-            }
-            if h.repos.is_empty() {
-                add(format!("{key}.repos"), "must list at least one repo".into());
-            }
-            for (i, r) in h.repos.iter().enumerate() {
-                if !self.repos.contains_key(r) {
-                    add(format!("{key}.repos[{i}]"), format!("no repo named {r:?}"));
-                }
-                if h.repos[..i].contains(r) {
-                    add(
-                        format!("{key}.repos[{i}]"),
-                        format!("{r:?} is listed twice"),
-                    );
-                }
-            }
-            // One borg_command per host, so one borg major version per host.
-            let versions: HashSet<u8> = h
-                .repos
-                .iter()
-                .filter_map(|r| self.repos.get(r).map(|r| r.borg_version))
-                .collect();
-            if versions.len() > 1 {
-                add(
-                    format!("{key}.repos"),
-                    "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it \
-                     into two hosts"
-                        .into(),
-                );
-            }
-            if h.ssh.host_keys.is_empty() {
-                add(format!("{key}.ssh.host_key"), keyscan_hint(&h.ssh.host));
-            }
-            if h.sources.is_empty() {
-                add(
-                    format!("{key}.sources"),
-                    "must list at least one path".into(),
-                );
-            }
-            for repo in h.schedules.keys() {
-                if !h.repos.contains(repo) {
-                    add(
-                        format!("{key}.schedules.{repo}"),
-                        "is not one of the host's repos".into(),
-                    );
-                }
-            }
+            self.check_host(&mut err, name, h);
         }
         err
+    }
+
+    fn check_repo(&self, err: &mut Vec<String>, name: &str, r: &Repo) {
+        let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
+        let key = format!("repos.{name}");
+        if let Some(e) = check_name(name) {
+            add(key.clone(), e);
+        }
+        if let RepoLocation::Remote(rem) = &r.location
+            && rem.host_keys.is_empty()
+        {
+            add(format!("{key}.remote.host_key"), keyscan_hint(&rem.host));
+        }
+        let k = r.retention;
+        if k.hourly + k.daily + k.weekly + k.monthly + k.yearly == 0 {
+            add(
+                format!("{key}.retention"),
+                "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly".into(),
+            );
+        }
+        if let Some(from) = &r.migrate_from {
+            let key = format!("{key}.migrate_from");
+            if r.borg_version != 2 {
+                add(
+                    key.clone(),
+                    "only a borg 2 repo can be migrated into".into(),
+                );
+            }
+            match self.repos.get(from) {
+                None => add(key, format!("{from:?} is not a repo in the config")),
+                Some(f) if f.borg_version != 1 => add(key, format!("{from} must be a borg 1 repo")),
+                Some(f) => {
+                    if matches!(f.location, RepoLocation::Remote(_))
+                        && matches!(r.location, RepoLocation::Remote(_))
+                    {
+                        add(key, "at most one of the two repos can be remote".into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_host(&self, err: &mut Vec<String>, name: &str, h: &Host) {
+        let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
+        let key = format!("hosts.{name}");
+        if let Some(e) = check_name(name) {
+            add(key.clone(), e);
+        }
+        if h.repos.is_empty() {
+            add(format!("{key}.repos"), "must list at least one repo".into());
+        }
+        for (i, r) in h.repos.iter().enumerate() {
+            if !self.repos.contains_key(r) {
+                add(format!("{key}.repos[{i}]"), format!("no repo named {r:?}"));
+            }
+            if h.repos[..i].contains(r) {
+                add(
+                    format!("{key}.repos[{i}]"),
+                    format!("{r:?} is listed twice"),
+                );
+            }
+        }
+        // One borg_command per host, so one borg major version per host.
+        let versions: HashSet<u8> = (h.repos.iter())
+            .filter_map(|r| self.repos.get(r).map(|r| r.borg_version))
+            .collect();
+        if versions.len() > 1 {
+            add(
+                format!("{key}.repos"),
+                "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it into \
+                 two hosts"
+                    .into(),
+            );
+        }
+        if h.ssh.host_keys.is_empty() {
+            add(format!("{key}.ssh.host_key"), keyscan_hint(&h.ssh.host));
+        }
+        if h.sources.is_empty() {
+            add(
+                format!("{key}.sources"),
+                "must list at least one path".into(),
+            );
+        }
+        for repo in h.schedules.keys() {
+            if !h.repos.contains(repo) {
+                add(
+                    format!("{key}.schedules.{repo}"),
+                    "is not one of the host's repos".into(),
+                );
+            }
+        }
     }
 }
 

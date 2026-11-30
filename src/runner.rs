@@ -11,9 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::bootstrap;
 use crate::borg::{self, CreateSpec};
 use crate::config::{Config, Host, Repo};
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, now};
 use crate::ipc::{ArchiveInfo, ArchiveSizes, RunStatus};
-use crate::job::{Finished, JobError, Reason, STOP_GRACE, Stop};
+use crate::job::{self, Finished, JobError, Reason, STOP_GRACE, Stop};
 use crate::maint;
 use crate::paths;
 use crate::secrets;
@@ -151,7 +151,8 @@ async fn locked_create(
     };
     d.mark_running(run);
     let mut undo = Undo::default();
-    let result = create_steps(d, m, host, repo, run, stop, &mut undo).await;
+    let result =
+        (create_steps(d, m, host, repo, run, stop, &mut undo).await).unwrap_or_else(Finished::from);
     let touched = undo.forward.is_some();
     teardown(d, m, run, undo).await;
 
@@ -299,26 +300,38 @@ impl JobProc {
     }
 }
 
-/// Step 5: run the bootstrap script over the master.
-pub async fn spawn_job(
+/// Step 5: the bootstrap for `argv` (after the `pre` shell lines), with
+/// the repo's passphrase, run over the master.
+pub async fn launch(
     d: &Arc<Daemon>,
     m: &Master,
-    run: &str,
     repo: &Repo,
-    script: String,
-) -> Result<JobProc, Finished> {
+    t: &Tunnel,
+    argv: &[String],
+    pre: &[String],
+    run: &str,
+) -> Result<JobProc, JobError> {
+    let passphrase = secrets::passphrase(&repo.name)?;
+    let script = bootstrap::job_script(&bootstrap::Job {
+        dir: &t.dir,
+        passphrase: &passphrase,
+        repo_url: &t.url,
+        pre,
+        argv,
+    });
+    drop(passphrase);
     let mut child = m
         .shell()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| Finished::failed(format!("cannot run ssh: {e}")))?;
+        .map_err(|e| format!("cannot run ssh: {e}"))?;
     let mut stdin = child.stdin.take().expect("piped");
     let write = stdin.write_all(script.as_bytes()).await;
     drop(stdin);
     drop(script);
-    write.map_err(|e| Finished::failed(format!("sending the bootstrap: {e}")))?;
+    write.map_err(|e| format!("sending the bootstrap: {e}"))?;
 
     let pid: Arc<Mutex<Option<u32>>> = Arc::default();
     let stdout = {
@@ -437,18 +450,9 @@ async fn create_steps(
     run: &str,
     stop: &mut Stop,
     undo: &mut Undo,
-) -> Finished {
+) -> Result<Finished, JobError> {
     let backend = borg::backend(repo);
-    let t = match open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo).await {
-        Ok(t) => t,
-        Err(e) => return e.into(),
-    };
-    let passphrase = match secrets::passphrase(&repo.name) {
-        Ok(p) => p,
-        Err(e) => return Finished::failed(e),
-    };
-
-    // 5. Bootstrap + create.
+    let t = open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo).await?;
     let mut argv = host.borg_command.clone();
     argv.extend(backend.create_args(&CreateSpec {
         host: &host.name,
@@ -456,59 +460,14 @@ async fn create_steps(
         exclude: &host.exclude,
         compression: &repo.compression,
     }));
-    let script = bootstrap::job_script(&bootstrap::Job {
-        dir: &t.dir,
-        passphrase: &passphrase,
-        repo_url: &t.url,
-        pre: &[],
-        argv: &argv,
-    });
-    drop(passphrase);
     d.log(run, format!("borg create -> {} ({})", repo.name, t.url));
-
-    let job = match spawn_job(d, m, run, repo, script).await {
-        Ok(j) => j,
-        Err(f) => return f,
-    };
+    let job = launch(d, m, repo, &t, &argv, &[], run).await?;
     let ended = wait_job(d, m, run, job, stop).await;
     // A checkpoint may have been saved even when it was cut short.
     let archive = backend.parse_create_stats(&ended.stdout);
     if let Some(f) = ended.cut_short() {
-        return Finished { archive, ..f };
+        return Ok(Finished { archive, ..f });
     }
-    let Ended {
-        code, last_error, ..
-    } = ended;
-    let status = backend.outcome(code);
-    let error = match status {
-        RunStatus::Failed => Some(format!(
-            "borg create failed (exit {}){}{}",
-            code.unwrap_or(-1),
-            last_error
-                .as_ref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default(),
-            if last_error
-                .as_deref()
-                .is_some_and(|e| backend.is_missing_repo_error(e))
-            {
-                match d.db.repo_state(&repo.name, crate::daemon::now()) {
-                    Ok(s) if s.exists_since.is_some() => {
-                        format!(" ({})", crate::maint::missing_known_repo(repo))
-                    }
-                    _ => format!(
-                        " (borg-cube creates new repos when the config loads: see that \
-                         init run's log, or run `borg-cube msg init {}`)",
-                        repo.name
-                    ),
-                }
-            } else {
-                String::new()
-            }
-        )),
-        RunStatus::Interrupted => Some(format!("borg was killed (exit {})", code.unwrap_or(-1))),
-        _ => None,
-    };
     if let Some(a) = &archive {
         d.log(
             run,
@@ -518,12 +477,44 @@ async fn create_steps(
             ),
         );
     }
-    Finished {
+    let status = backend.outcome(ended.code);
+    Ok(Finished {
         status,
-        exit_code: code,
-        error,
+        exit_code: ended.code,
+        error: create_error(d, repo, status, ended.code, ended.last_error.as_deref()),
         archive,
+    })
+}
+
+/// A failed create's error, with a hint when the repo isn't there.
+fn create_error(
+    d: &Daemon,
+    repo: &Repo,
+    status: RunStatus,
+    code: Option<i32>,
+    last_error: Option<&str>,
+) -> Option<String> {
+    match status {
+        RunStatus::Failed => {}
+        RunStatus::Interrupted => {
+            return Some(format!("borg was killed (exit {})", code.unwrap_or(-1)));
+        }
+        _ => return None,
     }
+    let mut e = job::exit_error("borg create", code, last_error);
+    if last_error.is_some_and(|l| borg::backend(repo).is_missing_repo_error(l)) {
+        let known = (d.db.repo_state(&repo.name, now())).is_ok_and(|s| s.exists_since.is_some());
+        e.push_str(&if known {
+            format!(" ({})", maint::missing_known_repo(repo))
+        } else {
+            format!(
+                " (borg-cube creates new repos when the config loads: see that init run's \
+                 log, or run `borg-cube msg init {}`)",
+                repo.name
+            )
+        });
+    }
+    Some(e)
 }
 
 /// Step 6: undo whatever was set up, in reverse. Runs on every exit path.

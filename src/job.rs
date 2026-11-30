@@ -170,6 +170,15 @@ impl Finished {
     }
 }
 
+/// "<what> failed (exit N): <borg's last error>".
+pub fn exit_error(what: &str, code: Option<i32>, last_error: Option<&str>) -> String {
+    format!(
+        "{what} failed (exit {}){}",
+        code.map(|c| c.to_string()).unwrap_or("signal".into()),
+        last_error.map(|e| format!(": {e}")).unwrap_or_default()
+    )
+}
+
 /// Send a signal to a local child's whole process group (the child was
 /// started with `process_group(0)`; tokio's `kill` only sends SIGKILL).
 pub fn signal_group(pid: Option<u32>, sig: libc::c_int) {
