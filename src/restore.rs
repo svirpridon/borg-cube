@@ -8,10 +8,10 @@ use crate::borg::{self, ArchiveRef};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, fmt_time, now};
 use crate::ipc::ArchiveInfo;
-use crate::job::{Finished, JobError, Stop};
+use crate::job::{self, Finished, JobError, Stop};
 use crate::shell::quote;
 use crate::ssh::{Master, Target};
-use crate::{bootstrap, maint, mount, paths, runner, secrets};
+use crate::{maint, mount, paths, runner};
 
 /// Validate and queue a restore; returns the run id.
 pub fn start(
@@ -91,7 +91,7 @@ impl Restore {
             Err(e) => return e.into(),
         };
         let mut undo = runner::Undo::default();
-        let result = self.steps(d, &m, run, stop, &mut undo).await;
+        let result = (self.steps(d, &m, run, stop, &mut undo).await).unwrap_or_else(Finished::from);
         let touched = undo.forward.is_some();
         runner::teardown(d, &m, run, undo).await;
         m.close().await;
@@ -112,15 +112,10 @@ impl Restore {
         run: &str,
         stop: &mut Stop,
         undo: &mut runner::Undo,
-    ) -> Finished {
-        let (host, repo, archive, paths_in) = (&self.host, &self.repo, &self.archive, &self.paths);
+    ) -> Result<Finished, JobError> {
+        let (host, repo, archive) = (&self.host, &self.repo, &self.archive);
         let backend = borg::backend(repo);
-        let t = match runner::open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => return e.into(),
-        };
+        let t = runner::open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo).await?;
         let dest = match &self.to {
             Some(t) => t.clone(),
             None => format!(
@@ -131,85 +126,62 @@ impl Restore {
             ),
         };
         if !dest.starts_with('/') {
-            return Finished::failed("cannot tell the client's home directory; give --to");
+            return Err("cannot tell the client's home directory; give --to"
+                .to_string()
+                .into());
         }
-        let passphrase = match secrets::passphrase(&repo.name) {
-            Ok(p) => p,
-            Err(e) => return Finished::failed(e),
-        };
         let mut argv = host.borg_command.clone();
-        argv.extend(backend.extract_args(
-            &ArchiveRef {
-                name: &archive.name,
-                id: &archive.id,
-            },
-            paths_in,
-        ));
-        let q = quote(&dest);
-        // Never overwrite: the destination must be new or empty.
-        let pre = vec![
-            format!(
-                "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then echo \"borg-cube: {} is not empty\" >&2; exit 3; fi",
-                dest.replace('"', "")
-            ),
-            format!("mkdir -p -- {q}"),
-            format!("cd -- {q}"),
-        ];
-        let script = bootstrap::job_script(&bootstrap::Job {
-            dir: &t.dir,
-            passphrase: &passphrase,
-            repo_url: &t.url,
-            pre: &pre,
-            argv: &argv,
-        });
-        drop(passphrase);
-        d.log(
-            run,
-            format!(
-                "borg extract {}::{}{} -> {}:{dest}",
-                repo.name,
-                archive.name,
-                if paths_in.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", paths_in.join(" "))
-                },
-                host.name
-            ),
-        );
-        let job = match runner::spawn_job(d, m, run, repo, script).await {
-            Ok(j) => j,
-            Err(f) => return f,
+        let which = ArchiveRef {
+            name: &archive.name,
+            id: &archive.id,
         };
+        argv.extend(backend.extract_args(&which, &self.paths));
+        let mut what = format!("{}::{}", repo.name, archive.name);
+        for p in &self.paths {
+            what.push(' ');
+            what.push_str(p);
+        }
+        d.log(run, format!("borg extract {what} -> {}:{dest}", host.name));
+        let job = runner::launch(d, m, repo, &t, &argv, &into_new_dir(&dest), run).await?;
         let ended = runner::wait_job(d, m, run, job, stop).await;
         if let Some(f) = ended.cut_short() {
-            return f;
+            return Ok(f);
         }
-        let (code, last_error) = (ended.code, ended.last_error);
-        if code == Some(3) {
-            return Finished {
-                exit_code: code,
-                ..Finished::failed(format!("{dest} on {} is not empty", host.name))
-            };
+        let code = ended.code;
+        let failed = |e: String| Finished {
+            exit_code: code,
+            ..Finished::failed(e)
+        };
+        if code == Some(NOT_EMPTY) {
+            return Ok(failed(format!("{dest} on {} is not empty", host.name)));
         }
         let status = backend.outcome(code);
-        if status.is_success() {
-            d.log(run, format!("restored into {}:{dest}", host.name));
-            Finished {
-                status,
-                exit_code: code,
-                error: None,
-                archive: None,
-            }
-        } else {
-            Finished {
-                exit_code: code,
-                ..Finished::failed(format!(
-                    "borg extract failed (exit {}){}",
-                    code.map(|c| c.to_string()).unwrap_or("signal".into()),
-                    last_error.map(|e| format!(": {e}")).unwrap_or_default()
-                ))
-            }
+        if !status.is_success() {
+            let e = job::exit_error("borg extract", code, ended.last_error.as_deref());
+            return Ok(failed(e));
         }
+        d.log(run, format!("restored into {}:{dest}", host.name));
+        Ok(Finished {
+            status,
+            exit_code: code,
+            ..Finished::ok()
+        })
     }
+}
+
+/// The exit code of the prelude when the destination isn't empty.
+const NOT_EMPTY: i32 = 3;
+
+/// Shell lines that make `dest` and step into it, refusing a non-empty
+/// one: a restore never overwrites.
+fn into_new_dir(dest: &str) -> Vec<String> {
+    let q = quote(dest);
+    vec![
+        format!(
+            "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then echo \"borg-cube: {} is not empty\" >&2; exit {NOT_EMPTY}; fi",
+            dest.replace('"', "")
+        ),
+        format!("mkdir -p -- {q}"),
+        format!("cd -- {q}"),
+    ]
 }

@@ -9,14 +9,16 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::bootstrap::Preflight;
 use crate::borg::{self, ArchiveRef, MountSpec};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, now};
 use crate::ipc::{ArchiveInfo, Event, MountInfo, RunStatus};
-use crate::job::{Finished, JobError, Reason, Stop};
+use crate::job::{self, Finished, JobError, Reason, Stop};
+use crate::runner::{JobProc, Tunnel};
 use crate::shell::quote;
 use crate::ssh::{Master, Target};
-use crate::{bootstrap, maint, paths, runner, secrets};
+use crate::{maint, paths, runner};
 
 /// How long `msg mount` waits for the mount to appear before replying.
 const MOUNT_WAIT: Duration = Duration::from_secs(90);
@@ -55,6 +57,45 @@ impl Mounts {
         let e = m.get_mut(&(host.to_string(), repo.to_string()))?;
         f(&mut e.info);
         Some(e.info.clone())
+    }
+
+    fn get(&self, host: &str, repo: &str) -> Option<MountInfo> {
+        self.inner
+            .lock()
+            .expect("lock")
+            .get(&(host.to_string(), repo.to_string()))
+            .map(|e| e.info.clone())
+    }
+
+    /// Claim (host, repo) for a new mount: the table entry, and the job's
+    /// ends of its channels. Refused while another mount has it.
+    fn reserve(&self, info: MountInfo) -> Result<(Channels, watch::Receiver<Phase>), String> {
+        let key = (info.host.clone(), info.repo.clone());
+        let mut m = self.inner.lock().expect("lock");
+        if let Some(e) = m.get(&key) {
+            return Err(format!(
+                "{} is already mounted on {} (run {}); unmount it first",
+                key.1, key.0, e.info.run
+            ));
+        }
+        let (phase_tx, phase_rx) = watch::channel(Phase::Starting);
+        let (unmount_tx, unmount_rx) = watch::channel(false);
+        let (expires_tx, expires_rx) = watch::channel(info.expires_at);
+        m.insert(
+            key,
+            Entry {
+                info,
+                phase: phase_rx.clone(),
+                unmount: unmount_tx,
+                expires: expires_tx,
+            },
+        );
+        let ch = Channels {
+            phase: phase_tx,
+            unmount: unmount_rx,
+            expires: expires_rx,
+        };
+        Ok((ch, phase_rx))
     }
 
     fn remove(&self, host: &str, repo: &str) -> Option<MountInfo> {
@@ -136,90 +177,55 @@ pub async fn start(
         None => None,
     };
 
-    let key = (host.to_string(), repo.to_string());
-    let (phase_tx, mut phase_rx) = watch::channel(Phase::Starting);
-    let (unmount_tx, unmount_rx) = watch::channel(false);
-    let (exp_tx, exp_rx) = watch::channel(now() + dur.as_secs());
-    {
-        // Reserve the slot first (the run is created without this lock).
-        let mut m = d.mounts.inner.lock().expect("lock");
-        if let Some(e) = m.get(&key) {
-            return Err(format!(
-                "{repo} is already mounted on {host} (run {}); unmount it first",
-                e.info.run
-            ));
-        }
-        m.insert(
-            key.clone(),
-            Entry {
-                info: MountInfo {
-                    run: String::new(),
-                    host: host.into(),
-                    repo: repo.into(),
-                    archive: archive.as_ref().map(|a| a.name.clone()),
-                    client_path: None,
-                    started: now(),
-                    expires_at: *exp_rx.borrow(),
-                    mounted: false,
-                },
-                phase: phase_rx.clone(),
-                unmount: unmount_tx,
-                expires: exp_tx,
-            },
-        );
-    }
-    let (run, cancel) = match d.start_run(host, repo, "mount") {
-        Ok(x) => x,
-        Err(e) => {
-            d.mounts.remove(host, repo);
-            return Err(e);
-        }
-    };
+    // Reserve the slot first (the run is created without its lock).
+    let (ch, mut phase) = d.mounts.reserve(MountInfo {
+        run: String::new(),
+        host: host.into(),
+        repo: repo.into(),
+        archive: archive.as_ref().map(|a| a.name.clone()),
+        client_path: None,
+        started: now(),
+        expires_at: now() + dur.as_secs(),
+        mounted: false,
+    })?;
+    let (run, cancel) = d
+        .start_run(host, repo, "mount")
+        .inspect_err(|_| drop(d.mounts.remove(host, repo)))?;
     d.mounts.update(host, repo, |i| i.run = run.clone());
 
-    let dd = d.clone();
-    let runid = run.clone();
+    let job = Job {
+        d: d.clone(),
+        host: h,
+        repo: r,
+        archive,
+        run: run.clone(),
+        ch,
+    };
     d.clone().spawn_task(async move {
-        let stop = Stop::new(cancel, dd.shutdown_signal());
-        let job = Job {
-            d: dd.clone(),
-            host: h,
-            repo: r,
-            archive,
-            run: runid.clone(),
-            unmount: unmount_rx,
-            expires: exp_rx,
-            phase: phase_tx,
-        };
+        let stop = Stop::new(cancel, job.d.shutdown_signal());
         let f = job.run(stop).await;
-        let info = dd.mounts.remove(&job.host.name, &job.repo.name);
-        let _ = job.phase.send(Phase::Ended);
-        dd.finish(&runid, f);
+        let d = &job.d;
+        let info = d.mounts.remove(&job.host.name, &job.repo.name);
+        let _ = job.ch.phase.send(Phase::Ended);
+        d.finish(&job.run, f);
         if let Some(mut i) = info {
             i.mounted = false;
-            dd.emit(Event::MountEnded(i));
+            d.emit(Event::MountEnded(i));
         }
     });
 
-    let _ = tokio::time::timeout(MOUNT_WAIT, phase_rx.wait_for(|p| *p != Phase::Starting)).await;
-    let info = d
-        .mounts
-        .inner
-        .lock()
-        .expect("lock")
-        .get(&key)
-        .map(|e| e.info.clone());
-    match info {
-        Some(i) => Ok(i),
-        // It already ended: report why.
-        None => match d.db.run(&run)? {
-            Some(r) => Err(format!(
-                "mount failed: {}",
-                r.error.unwrap_or_else(|| format!("{:?}", r.status))
-            )),
-            None => Err("mount failed".into()),
-        },
+    let _ = tokio::time::timeout(MOUNT_WAIT, phase.wait_for(|p| *p != Phase::Starting)).await;
+    if let Some(i) = d.mounts.get(host, repo) {
+        return Ok(i);
     }
+    // It already ended: report why.
+    Err(match d.db.run(&run)? {
+        Some(r) => format!(
+            "mount failed: {}",
+            r.error.unwrap_or_else(|| format!("{:?}", r.status))
+        ),
+        None => "mount failed".into(),
+    })
 }
 
 /// `msg unmount`: end the mount and wait until it is gone.
@@ -273,15 +279,49 @@ pub fn extend(
         .ok_or_else(|| "the mount just ended".into())
 }
 
+/// The job's ends of a mount's channels (the table entry has the others).
+struct Channels {
+    phase: watch::Sender<Phase>,
+    unmount: watch::Receiver<bool>,
+    expires: watch::Receiver<u64>,
+}
+
 struct Job {
     d: Arc<Daemon>,
     host: Host,
     repo: Repo,
     archive: Option<ArchiveInfo>,
     run: String,
-    unmount: watch::Receiver<bool>,
-    expires: watch::Receiver<u64>,
-    phase: watch::Sender<Phase>,
+    ch: Channels,
+}
+
+/// Where the mount goes on the client.
+struct Place {
+    /// `mount_point`: made 0700, so other local users can't reach the mount.
+    base: String,
+    dir: String,
+    /// `fusermount3` or `fusermount`, else `umount`.
+    fusermount: Option<String>,
+}
+
+impl Place {
+    /// A shell test: is it mounted?
+    fn mounted(&self) -> String {
+        format!("grep -qs ' {} fuse' /proc/mounts", self.dir)
+    }
+
+    /// A lazy unmount: it goes even while something still uses the mount.
+    fn unmount(&self) -> String {
+        let q = quote(&self.dir);
+        match &self.fusermount {
+            Some(f) => format!("{f} -u -z -- {q}"),
+            None => format!("umount -l -- {q}"),
+        }
+    }
+}
+
+async fn is_mounted(m: &Master, place: &Place) -> bool {
+    (m.run_script(&format!("{}\n", place.mounted())).await).is_ok_and(|o| o.status.success())
 }
 
 /// Why a mount ended, besides a stop.
@@ -296,7 +336,7 @@ impl Job {
         let d = &self.d;
         let run = self.run.as_str();
         let what = format!("mount {run} on {}", self.host.name);
-        let mut unmount = self.unmount.clone();
+        let mut unmount = self.ch.unmount.clone();
 
         // The repo: a mount holds it like any job.
         let _guard = tokio::select! {
@@ -324,9 +364,10 @@ impl Job {
         };
         let mut undo = runner::Undo::default();
         let mut mount_dir = None;
-        let result = self
+        let result = (self
             .steps(&master, &mut stop, &mut undo, &mut mount_dir)
-            .await;
+            .await)
+            .unwrap_or_else(Finished::from);
         let lost = result.status == RunStatus::Interrupted
             && result.error.as_deref() == Some(runner::LINK_LOST);
         if lost {
@@ -367,170 +408,176 @@ impl Job {
         stop: &mut Stop,
         undo: &mut runner::Undo,
         mount_dir: &mut Option<String>,
-    ) -> Finished {
-        let d = &self.d;
-        let run = self.run.as_str();
-        let host = &self.host;
-        let backend = borg::backend(&self.repo);
-        let t =
-            match runner::open_tunnel(d, m, host, &host.mount_command, &self.repo, run, stop, undo)
-                .await
-            {
-                Ok(t) => t,
-                Err(e) => return e.into(),
-            };
-        if !t.preflight.fuse {
-            return Finished::failed(format!(
+    ) -> Result<Finished, JobError> {
+        let (d, run, host) = (&self.d, self.run.as_str(), &self.host);
+        let t = runner::open_tunnel(d, m, host, &host.mount_command, &self.repo, run, stop, undo)
+            .await?;
+        let place = self.place(m, &t.preflight).await?;
+        *mount_dir = Some(place.dir.clone());
+        let job = self.launch(m, &t, &place).await?;
+        let mut job = match self.wait_until_mounted(m, job, &place, stop).await {
+            Ok(j) => j,
+            Err(f) => return Ok(f),
+        };
+        let info = d.mounts.update(&host.name, &self.repo.name, |i| {
+            i.mounted = true;
+            i.client_path = Some(place.dir.clone());
+        });
+        let _ = self.ch.phase.send(Phase::Mounted);
+        d.log(run, format!("mounted at {}:{}", host.name, place.dir));
+        if let Some(i) = info {
+            d.emit(Event::MountStarted(i));
+        }
+        let end = self.hold(&mut job, stop).await;
+        Ok(self.end(m, job, end, &place).await)
+    }
+
+    /// Where to mount, after checking the client can, and clearing a stale
+    /// mount left there by a job that died without teardown.
+    async fn place(&self, m: &Master, p: &Preflight) -> Result<Place, String> {
+        if !p.fuse {
+            return Err(format!(
                 "{} has no /dev/fuse: mounting needs FUSE on the client",
-                host.name
+                self.host.name
             ));
         }
-        let base = host
-            .mount_point
-            .clone()
-            .unwrap_or_else(|| format!("{}/borg-cube", t.preflight.home.trim_end_matches('/')));
+        let base = (self.host.mount_point.clone())
+            .unwrap_or_else(|| format!("{}/borg-cube", p.home.trim_end_matches('/')));
         if !base.starts_with('/') {
-            return Finished::failed("cannot tell the client's home directory");
+            return Err("cannot tell the client's home directory".into());
         }
-        let dir = format!("{base}/{}", self.repo.name);
-        let fusermount = t.preflight.fusermount.clone();
-
-        // A stale mount left by a job that died without teardown.
+        let place = Place {
+            dir: format!("{base}/{}", self.repo.name),
+            base,
+            fusermount: p.fusermount.clone(),
+        };
         let sweep = format!(
-            "if grep -qs ' {dir} fuse' /proc/mounts; then {} 2>/dev/null; fi\n",
-            unmount_cmd(fusermount.as_deref(), &dir),
-            dir = dir
+            "if {}; then {} 2>/dev/null; fi\n",
+            place.mounted(),
+            place.unmount()
         );
         let _ = m.run_script(&sweep).await;
+        Ok(place)
+    }
 
-        let passphrase = match secrets::passphrase(&self.repo.name) {
-            Ok(p) => p,
-            Err(e) => return Finished::failed(e),
-        };
+    /// Start `borg mount --foreground` on the client.
+    async fn launch(&self, m: &Master, t: &Tunnel, place: &Place) -> Result<JobProc, JobError> {
+        let host = &self.host;
         // Through sudo the mount belongs to root: let the login user in.
-        let options: Vec<String> = if host
-            .mount_command
-            .iter()
-            .any(|w| w == "sudo" || w.ends_with("/sudo"))
-        {
-            vec!["allow_other".into()]
+        let sudo = (host.mount_command.iter()).any(|w| w == "sudo" || w.ends_with("/sudo"));
+        let options = if sudo {
+            vec!["allow_other".to_string()]
         } else {
             Vec::new()
         };
         let mut argv = host.mount_command.clone();
-        argv.extend(backend.mount_args(&MountSpec {
-            archive: self.archive.as_ref().map(|a| ArchiveRef {
+        argv.extend(borg::backend(&self.repo).mount_args(&MountSpec {
+            archive: (self.archive.as_ref()).map(|a| ArchiveRef {
                 name: &a.name,
                 id: &a.id,
             }),
-            mount_point: &dir,
+            mount_point: &place.dir,
             options: &options,
         }));
-        // The parent is 0700, so other local users can't reach the mount.
-        let pre = vec![
-            format!("mkdir -p -- {}", quote(&base)),
-            format!("chmod 700 -- {}", quote(&base)),
-            format!("mkdir -p -- {}", quote(&dir)),
+        let pre = [
+            format!("mkdir -p -- {}", quote(&place.base)),
+            format!("chmod 700 -- {}", quote(&place.base)),
+            format!("mkdir -p -- {}", quote(&place.dir)),
         ];
-        let script = bootstrap::job_script(&bootstrap::Job {
-            dir: &t.dir,
-            passphrase: &passphrase,
-            repo_url: &t.url,
-            pre: &pre,
-            argv: &argv,
-        });
-        drop(passphrase);
-        *mount_dir = Some(dir.clone());
+        let what = match &self.archive {
+            Some(a) => format!("{}::{}", self.repo.name, a.name),
+            None => self.repo.name.clone(),
+        };
+        let (d, run) = (&self.d, self.run.as_str());
         d.log(
             run,
-            format!(
-                "borg mount {}{} -> {}:{dir}",
-                self.repo.name,
-                self.archive
-                    .as_ref()
-                    .map(|a| format!("::{}", a.name))
-                    .unwrap_or_default(),
-                host.name
-            ),
+            format!("borg mount {what} -> {}:{}", host.name, place.dir),
         );
-        let mut job = match runner::spawn_job(d, m, run, &self.repo, script).await {
-            Ok(j) => j,
-            Err(f) => return f,
-        };
+        runner::launch(d, m, &self.repo, t, &argv, &pre, run).await
+    }
 
-        // Wait for it to show up in /proc/mounts.
-        let probe = format!("grep -qs ' {dir} fuse' /proc/mounts\n");
+    /// Wait (up to 60 s) for the mount to show up in /proc/mounts. On
+    /// failure or a stop, borg is stopped and the run's result returned.
+    async fn wait_until_mounted(
+        &self,
+        m: &Master,
+        mut job: JobProc,
+        place: &Place,
+        stop: &mut Stop,
+    ) -> Result<JobProc, Finished> {
+        let (d, run) = (&self.d, self.run.as_str());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mounted = loop {
+        loop {
             if let Ok(Some(_)) = job.child.try_wait() {
-                break false;
+                break;
             }
-            if m.run_script(&probe).await.is_ok_and(|o| o.status.success()) {
-                break true;
+            if is_mounted(m, place).await {
+                return Ok(job);
             }
             if tokio::time::Instant::now() > deadline {
-                break false;
+                runner::interrupt(d, m, run, &mut job, "not mounted after 60s").await;
+                break;
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 r = stop.stopped() => {
                     runner::interrupt(d, m, run, &mut job, r.text()).await;
                     let _ = job.finish().await;
-                    return Finished::stopped(r);
+                    return Err(Finished::stopped(r));
                 }
             }
-        };
-        if !mounted {
-            if job.child.try_wait().ok().flatten().is_none() {
-                runner::interrupt(d, m, run, &mut job, "not mounted after 60s").await;
-            }
-            let (code, _, last_error) = job.finish().await;
-            return Finished {
-                exit_code: code,
-                ..Finished::failed(format!(
-                    "borg mount did not mount{}",
-                    last_error.map(|e| format!(": {e}")).unwrap_or_default()
-                ))
-            };
         }
-        let info = d.mounts.update(&host.name, &self.repo.name, |i| {
-            i.mounted = true;
-            i.client_path = Some(dir.clone());
-        });
-        let _ = self.phase.send(Phase::Mounted);
-        d.log(run, format!("mounted at {}:{dir}", host.name));
-        if let Some(i) = info {
-            d.emit(Event::MountStarted(i));
-        }
+        let (code, _, last_error) = job.finish().await;
+        Err(Finished {
+            exit_code: code,
+            ..Finished::failed(format!(
+                "borg mount did not mount{}",
+                last_error.map(|e| format!(": {e}")).unwrap_or_default()
+            ))
+        })
+    }
 
-        // Held until unmount, expiry, cancel/shutdown, or borg exiting.
-        let mut unmount = self.unmount.clone();
-        let mut expires = self.expires.clone();
-        let end: Result<End, Reason> = loop {
-            let at = *expires.borrow();
-            let left = Duration::from_secs(at.saturating_sub(now()));
+    /// Hold the mount until unmount, expiry, a stop, or borg exiting.
+    async fn hold(&self, job: &mut JobProc, stop: &mut Stop) -> Result<End, Reason> {
+        let mut unmount = self.ch.unmount.clone();
+        let mut expires = self.ch.expires.clone();
+        loop {
+            let left = Duration::from_secs(expires.borrow().saturating_sub(now()));
             tokio::select! {
-                _ = job.child.wait() => break Ok(End::Exited),
-                r = stop.stopped() => break Err(r),
-                _ = unmount.wait_for(|u| *u) => break Ok(End::Unmounted),
+                _ = job.child.wait() => return Ok(End::Exited),
+                r = stop.stopped() => return Err(r),
+                _ = unmount.wait_for(|u| *u) => return Ok(End::Unmounted),
                 _ = tokio::time::sleep(left) => {
-                    if now() >= *expires.borrow() { break Ok(End::Expired) }
+                    if now() >= *expires.borrow() { return Ok(End::Expired) }
                 }
                 _ = expires.changed() => {}
             }
-        };
+        }
+    }
+
+    /// Stop borg mount if it still runs, make sure nothing stays mounted,
+    /// and say how the run ended.
+    async fn end(
+        &self,
+        m: &Master,
+        mut job: JobProc,
+        end: Result<End, Reason>,
+        place: &Place,
+    ) -> Finished {
+        let (d, run) = (&self.d, self.run.as_str());
         let why = match &end {
-            Ok(End::Unmounted) => "unmount".to_string(),
-            Ok(End::Expired) => "mount_max reached".to_string(),
-            Ok(End::Exited) => String::new(),
-            Err(r) => r.text().to_string(),
+            Ok(End::Unmounted) => "unmount",
+            Ok(End::Expired) => "mount_max reached",
+            Ok(End::Exited) => "",
+            Err(r) => r.text(),
         };
-        if !matches!(end, Ok(End::Exited)) {
-            runner::interrupt(d, m, run, &mut job, &why).await;
+        let exited = matches!(end, Ok(End::Exited));
+        if !exited {
+            runner::interrupt(d, m, run, &mut job, why).await;
         }
         let (code, _, last_error) = job.finish().await;
         // ssh exits 255 (or dies by a signal) when the link drops.
-        if matches!(end, Ok(End::Exited)) && (code == Some(255) || code.is_none()) {
+        if exited && (code == Some(255) || code.is_none()) {
             return Finished {
                 status: RunStatus::Interrupted,
                 exit_code: code,
@@ -539,30 +586,23 @@ impl Job {
             };
         }
         // Still mounted (borg didn't unmount on SIGINT): force it.
-        if m.run_script(&probe).await.is_ok_and(|o| o.status.success()) {
+        if is_mounted(m, place).await {
             d.log(run, "still mounted after borg exited: unmounting");
-            let _ = m
-                .run_script(&format!("{}\n", unmount_cmd(fusermount.as_deref(), &dir)))
-                .await;
+            let _ = m.run_script(&format!("{}\n", place.unmount())).await;
         }
-        match end {
-            Ok(End::Unmounted) | Ok(End::Expired) => Finished {
-                exit_code: code,
-                error: Some(why),
+        let f = match end {
+            Ok(End::Unmounted | End::Expired) => Finished {
+                error: Some(why.into()),
                 ..Finished::ok()
             },
-            Ok(End::Exited) => Finished {
-                exit_code: code,
-                ..Finished::failed(format!(
-                    "borg mount exited (exit {}){}",
-                    code.map(|c| c.to_string()).unwrap_or("signal".into()),
-                    last_error.map(|e| format!(": {e}")).unwrap_or_default()
-                ))
-            },
-            Err(r) => Finished {
-                exit_code: code,
-                ..Finished::stopped(r)
-            },
+            Ok(End::Exited) => {
+                Finished::failed(job::exit_error("borg mount", code, last_error.as_deref()))
+            }
+            Err(r) => Finished::stopped(r),
+        };
+        Finished {
+            exit_code: code,
+            ..f
         }
     }
 
@@ -614,13 +654,5 @@ impl Job {
             Err(_) => d.log(run, "cleanup: timed out"),
         }
         m.close().await;
-    }
-}
-
-/// A lazy unmount: it goes even while something still uses the mount.
-fn unmount_cmd(fusermount: Option<&str>, dir: &str) -> String {
-    match fusermount {
-        Some(f) => format!("{f} -u -z -- {}", quote(dir)),
-        None => format!("umount -l -- {}", quote(dir)),
     }
 }

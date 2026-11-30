@@ -81,14 +81,7 @@ impl BorgRun {
     }
 
     fn error(&self, what: &str) -> String {
-        format!(
-            "{what} failed (exit {}){}",
-            self.code.map(|c| c.to_string()).unwrap_or("signal".into()),
-            self.last_error
-                .as_ref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
-        )
+        job::exit_error(what, self.code, self.last_error.as_deref())
     }
 }
 
