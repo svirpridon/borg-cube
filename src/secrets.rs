@@ -2,8 +2,7 @@
 //! (PLAN.md "Secrets"). They are read when needed, never logged, and never
 //! put on a command line.
 
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -27,12 +26,12 @@ pub fn passphrase(repo: &str) -> Result<String, String> {
     read(&paths::passphrase_secret(repo))
 }
 
-/// Secrets the config needs that aren't there, each with the command that
-/// creates it.
+/// Secrets the config needs that aren't there (or, for the SSH key, that
+/// ssh won't use), each with what to do about it.
 pub fn missing(cfg: &Config) -> Vec<String> {
     let mut names = vec![paths::SSH_KEY_SECRET.to_string()];
     names.extend(cfg.repos.keys().map(|r| paths::passphrase_secret(r)));
-    names
+    let mut problems: Vec<String> = names
         .into_iter()
         .filter(|n| !secret_path(n).is_file())
         .map(|n| {
@@ -43,27 +42,30 @@ pub fn missing(cfg: &Config) -> Vec<String> {
             };
             format!("missing secret {n}: create it with `{hint}`")
         })
-        .collect()
+        .collect();
+    if let Err(e) = ssh_key_private() {
+        problems.push(e);
+    }
+    problems
 }
 
-/// ssh refuses a key file others can read, and secret mounts are often
-/// 0444, so copy the key into the runtime dir with mode 0600.
-pub fn install_ssh_key(dest: &Path) -> Result<(), String> {
-    let src = secret_path(paths::SSH_KEY_SECRET);
-    let key = std::fs::read(&src).map_err(|e| format!("secret {}: {e}", paths::SSH_KEY_SECRET))?;
-    if let Some(dir) = dest.parent() {
-        ensure_private_dir(dir)?;
+/// ssh refuses a private key that others can read, and podman mounts
+/// secrets 0444 unless told otherwise. The key is used where it is
+/// mounted, never copied.
+fn ssh_key_private() -> Result<(), String> {
+    let Ok(meta) = std::fs::metadata(paths::ssh_key()) else {
+        return Ok(()); // missing: reported as such
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 == 0 {
+        return Ok(());
     }
-    let _ = std::fs::remove_file(dest);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dest)
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    f.write_all(&key)
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(())
+    Err(format!(
+        "secret {} is readable by others (mode {mode:04o}), so ssh won't use it: mount it \
+         with mode 0400 (`--secret {0},mode=0400`; Quadlet: `Secret={0},mode=0400`; compose \
+         with a file secret: `chmod 600` the file)",
+        paths::SSH_KEY_SECRET
+    ))
 }
 
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -75,14 +77,12 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 /// `borg-cube ssh-pubkey`: the public half, to install on clients and on
 /// rsync.net.
 pub fn public_key() -> Result<String, String> {
-    let tmp = std::env::temp_dir().join(format!("borg-cube-pubkey-{}", std::process::id()));
-    install_ssh_key(&tmp.join("key"))?;
+    ssh_key_private()?;
     let out = std::process::Command::new("ssh-keygen")
         .args(["-y", "-f"])
-        .arg(tmp.join("key"))
-        .output();
-    let _ = std::fs::remove_dir_all(&tmp);
-    let out = out.map_err(|e| format!("ssh-keygen: {e}"))?;
+        .arg(paths::ssh_key())
+        .output()
+        .map_err(|e| format!("ssh-keygen: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "ssh-keygen -y: {}",

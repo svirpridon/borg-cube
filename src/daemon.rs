@@ -897,11 +897,10 @@ async fn watch_config(d: Arc<Daemon>) {
     }
 }
 
-/// Before the daemon starts: the runtime dir, the SSH key, known_hosts,
+/// Before the daemon starts: the runtime dir, known_hosts,
 /// the database (marking runs a crash left behind) and the control socket.
 fn prepare(cfg: &Config) -> Result<(UnixListener, Db), String> {
     secrets::ensure_private_dir(&paths::runtime_dir())?;
-    secrets::install_ssh_key(&paths::ssh_key())?;
     write_known_hosts(cfg)?;
     for dir in [paths::logs_dir(), paths::state_dir().join("borg")] {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;

@@ -131,7 +131,7 @@ server_borg() { # repo, borg args…
   local r=$1; shift
   if [[ $r == *offsite* ]]; then
     x bc-server sh -c "export BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-$r)
-      export BORG_RSH='ssh -F /dev/null -i /run/borg-cube/ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.$r -o BatchMode=yes'
+      export BORG_RSH='ssh -F /dev/null -i /run/secrets/borg-cube-ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.$r -o BatchMode=yes'
       export BORG_BASE_DIR=/tmp/borg-by-hand BORG_REPO=ssh://borg@offsite/home/borg/repos/laptop
       borg $*"
   else
@@ -151,8 +151,8 @@ clean_both_ends() {
   if [[ ${2-} != server-stopped ]]; then
     procs=$(x bc-server sh -c 'ps -o args | grep -E "[b]org serve|[s]sh .*-S|[s]sh .*-M" || true')
     check "$label: no borg serve or ssh left on the server" test -z "$procs"
-    left=$(x bc-server sh -c 'cd /run/borg-cube && ls | grep -v -x -e control.sock -e ssh-key -e known_hosts' || true)
-    check "$label: server runtime dir has only control.sock, ssh-key, known_hosts" test -z "$left"
+    left=$(x bc-server sh -c 'cd /run/borg-cube && ls | grep -v -x -e control.sock -e known_hosts' || true)
+    check "$label: server runtime dir has only control.sock, known_hosts" test -z "$left"
   fi
 }
 

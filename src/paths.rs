@@ -30,7 +30,7 @@ pub fn logs_dir() -> PathBuf {
 }
 
 /// tmpfs in the container: control socket, job sockets, ControlMaster
-/// sockets, the copied SSH key and the generated known_hosts.
+/// sockets and the generated known_hosts.
 pub fn runtime_dir() -> PathBuf {
     under("/run/borg-cube")
 }
@@ -43,8 +43,9 @@ pub fn control_socket() -> PathBuf {
     runtime_dir().join("control.sock")
 }
 
+/// The SSH key, used where podman mounts it.
 pub fn ssh_key() -> PathBuf {
-    runtime_dir().join("ssh-key")
+    secrets_dir().join(SSH_KEY_SECRET)
 }
 
 pub fn known_hosts() -> PathBuf {
