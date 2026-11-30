@@ -43,6 +43,7 @@ sources      = ["/home/me"]
 repos        = ["laptop", "laptop-offsite"]   # run in this order
 ssh          = { user = "backup", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
 schedule     = "0 */2 * * *"                  # becomes due every 2 hours
+schedules    = { laptop-offsite = "0 3 * * *" }   # …but the offsite copy daily
 wake_on_lan  = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }
 borg_command = [
   "systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=borg-cube",

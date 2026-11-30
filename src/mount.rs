@@ -68,7 +68,7 @@ impl Mounts {
 
 /// An archive the user named: its full id, a unique id prefix (8+ hex
 /// digits), or its name (unique within the repo).
-fn resolve_archive(d: &Daemon, repo: &str, want: &str) -> Result<ArchiveInfo, String> {
+pub(crate) fn resolve_archive(d: &Daemon, repo: &str, want: &str) -> Result<ArchiveInfo, String> {
     let all = d.db.archives(repo)?;
     if let Some(a) = all.iter().find(|a| a.id == want) {
         return Ok(a.clone());

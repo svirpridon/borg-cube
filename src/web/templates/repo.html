@@ -3,9 +3,12 @@
 {% block page %}live{% endblock %}
 {% block main %}
 <h2>{{ repo }}</h2>
+<p class="muted">Restore extracts the archive on the client into
+<code>~/borg-cube-restore/{{ repo }}-&lt;time&gt;</code>; to pick files, mount it instead (or use
+<code>borg-cube msg restore</code> with paths).</p>
 {% if status %}<p class="muted">{{ status.location }}, {{ status.archives }} archives{% if status.frozen %}, <span class="st bad">frozen</span>{% endif %}</p>{% endif %}
 <table>
-  <tr><th>Archive</th><th>Started</th><th>Files</th><th>Size</th><th>New data</th><th>Mount on</th></tr>
+  <tr><th>Archive</th><th>Started</th><th>Files</th><th>Size</th><th>New data</th><th>On the client</th></tr>
   {% for a in archives %}
   <tr>
     <td>{{ a.name }}</td>
@@ -13,7 +16,10 @@
     <td>{% if a.stats %}{{ a.stats.nfiles }}{% endif %}</td>
     <td>{% if a.stats %}{{ a.stats.original_size|bytes }}{% endif %}</td>
     <td>{% if a.stats %}{{ a.stats.deduplicated_size|bytes }}{% endif %}</td>
-    <td class="actions">{% for h in hosts %}{{ m.btn("mount", h, back, host=h, repo=repo, archive=a.name) }}{% endfor %}</td>
+    <td class="actions">{% for h in hosts %}
+      {{ m.btn("mount", "Mount on " ~ h, back, host=h, repo=repo, archive=a.id) }}
+      {{ m.btn("restore", "Restore on " ~ h, back, host=h, repo=repo, archive=a.id) }}
+    {% endfor %}</td>
   </tr>
   {% else %}
   <tr><td colspan="6" class="muted">No archives yet.</td></tr>

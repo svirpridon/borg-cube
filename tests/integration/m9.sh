@@ -125,6 +125,11 @@ check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop2 lapto
 check "idle" wait_idle 60
 clean_both_ends "after the borg 2 mount"
 
+step "restore a borg 2 archive on the client (by id)"
+check "restore" sh -c "podman exec bc-server borg-cube msg restore laptop2 laptop2 ${id:0:12} /home/me/data/sub --to /home/me/r2 --wait >/dev/null"
+check "restored files" sh -c "test \"\$(podman exec bc-client cat /home/me/r2/home/me/data/sub/hello.txt)\" = hello"
+check "idle" wait_idle 60
+
 step "migrate borg 1 → borg 2"
 check "migrate old → migrated" sh -c 'podman exec bc-server borg-cube msg migrate old migrated --wait >/dev/null'
 n_old=$(json archives old | count '"id":')

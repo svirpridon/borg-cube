@@ -570,6 +570,13 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
         "unfreeze" => Request::Unfreeze {
             repo: f.repo.clone(),
         },
+        "restore" => Request::Restore {
+            host: f.host.clone(),
+            repo: f.repo.clone(),
+            archive: f.archive.clone(),
+            paths: Vec::new(),
+            to: None,
+        },
         other => return bad(format!("unknown action {other:?}")),
     };
     let back = if f.back.starts_with('/') && !f.back.starts_with("//") {

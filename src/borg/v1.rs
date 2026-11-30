@@ -145,6 +145,14 @@ impl BorgBackend for V1 {
         a
     }
 
+    fn extract_args(&self, archive: &super::ArchiveRef, paths: &[String]) -> Vec<String> {
+        let mut a = argv!["extract", "--log-json"];
+        a.extend(lock_wait());
+        a.push(format!("::{}", archive.name));
+        a.extend(paths.iter().cloned());
+        a
+    }
+
     fn init_args(&self) -> Vec<String> {
         argv![
             "init",

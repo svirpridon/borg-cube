@@ -220,8 +220,9 @@ Notes:
   per repo id, so the two don't fight.
 - Prune, compact and the archive-list update for each repo run **after the client session
   closes**, so a laptop can go back to sleep as soon as its creates are done.
-- Schedule is per host for now. A per-target `schedule` (e.g. offsite daily,
-  local hourly) is an easy later addition.
+- Schedule is per host, and a host's `schedules = { <repo> = "<cron>" }`
+  overrides it per target (e.g. offsite daily, local hourly; or
+  `"manual"`). A session runs only the targets that are due.
 
 ### Mounting on the client
 
@@ -297,7 +298,7 @@ all three cases. Only `ssh.user` and `borg_command` differ.
 | prune / compact | server | after the client session, under the repo lock |
 | check | server | on its own schedule |
 | migrate 1 → 2 | server | `borg2 transfer`, when you choose to |
-| restore to client (v2) | client | through the tunnel, `extract` |
+| restore to client | client | through the tunnel, `extract`, into a new dir |
 
 "Server" means the server's own borg, against the local path or over SSH to
 the remote repo host.
@@ -523,8 +524,17 @@ hosts) against keys in the TOML. There is no trust-on-first-use.
   inhibitor over a non-graphical ssh session (polkit action
   `org.freedesktop.login1.inhibit-block-sleep`). If not, ship a polkit rule in
   the docs, or put `sudo` before `systemd-inhibit`.
-- Possible later addition: the UI shows "overdue N days" per target, and a
-  notification goes out when that crosses a threshold.
+- Possible later addition: a notification when a target is overdue (see
+  "Notifications").
+
+## Notifications
+
+Not built. The web UI and `msg status` show each target's last success
+and last error; `msg event-stream` is there for anyone who wants to hook
+alerts on. A built-in `[notify]` (ntfy / webhook for failures, recoveries,
+frozen repos and overdue targets) is left out of v1. If it's added, it
+should send through `curl -K -` so no URL or token ends up on a command
+line.
 
 ## SQLite
 
@@ -647,6 +657,7 @@ them all.
 | `cancel <run>` | cancel a running job, with full teardown |
 | `mount <host> <repo> [<archive>] [--for 2h]` | mount on the client; returns once mounted and prints the client path |
 | `unmount <host> <repo>` | end a mount |
+| `restore <host> <repo> <archive> [<path>…] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<repo>-<time>`) |
 | `extend <host> <repo> [--for 1h]` | add time to a mount |
 | `prune <repo>`, `compact <repo>`, `check <repo>` | maintenance now |
 | `reindex [<repo>]` | rebuild archive rows from the repo |
@@ -893,6 +904,7 @@ src/
   runner.rs          one host session: its due creates, guaranteed teardown
   mount.rs           client mount jobs: start, extend, unmount, timeout
   job.rs             what every job shares: stop (cancel/shutdown), result
+  restore.rs         restore to the client: `extract` through the tunnel
   maint.rs           prune / compact / check, local or remote
   locks.rs           per-repo async mutex
   index.rs           archive list → SQLite, reconcile
@@ -1097,6 +1109,17 @@ restart keeps the history. Notes:
 - To verify on a real account: rsync.net's borg binary names
   (`borg_path`); the remote version preflight refuses a wrong one.
 
+M10 is done (2026-11-30): `tests/integration/m10.sh` checks a per-target
+`manual` schedule (the scheduler backs up the host's other target only)
+and restores (a whole archive into a fresh dir, some
+paths with `--to`, a non-empty destination refused); `m9.sh` restores a
+borg 2 archive by id. Notes:
+- **Restore never overwrites**: the destination must be missing or empty.
+  It holds the repo like a mount and runs the tamper check afterwards. In
+  user + sudo mode the files are written as root, with their owners from
+  the archive. The web UI's "Restore on <host>" extracts the whole
+  archive; picking files is what the mount is for.
+
 | # | Deliverable | Done when |
 |---|---|---|
 | M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
@@ -1109,7 +1132,7 @@ restart keeps the history. Notes:
 | M7 ✅ | Client mounts: `mount.rs`, `msg mount` / `unmount` / `extend` / `mounts`, UI buttons, `mount_max`, preflight FUSE checks, stale-mount sweep | Mount from the UI shows the archive on the client in all three login modes; unmount, timeout, a dropped link and daemon shutdown each leave no mount, socket or dir behind; a create waits while the repo is mounted |
 | M8 ✅ | Container (Dockerfile above, tini, healthcheck), `image.yml` publishing to GHCR (amd64 + arm64), Dependabot, compose and Quadlet examples (stop timeout, restart, health), install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit, FUSE), rsync.net setup docs | A `v0.1.0` tag publishes a multi-arch image to `ghcr.io/<owner>/borg-cube`; a fresh install from the README using that image works; `podman stop` and a host reboot during a create and during a mount leave both ends clean; podman shows the container healthy; image size recorded |
 | M9 ✅ | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
-| M10 (later) | Restore to client through the tunnel; notifications (webhook/ntfy); per-target schedules | — |
+| M10 ✅ | Restore to client through the tunnel; per-target schedules | A restore puts the archive's files on the client and never overwrites; a target with its own schedule runs on it |
 
 ## Test strategy
 
@@ -1237,5 +1260,9 @@ Made:
     refuses a client's deletes outright; `migrate` re-chunks (borg 2 has no
     BLAKE2 id hash) and leaves migrated archives out of the per-host prune.
 33. A host's repos share one borg major version.
+
+34. No built-in notifications (see "Notifications"); the UI, `msg status`
+    and `msg event-stream` cover it for now.
+35. Restore extracts into a new or empty directory only.
 
 Still open: none.
