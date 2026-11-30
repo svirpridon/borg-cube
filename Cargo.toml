@@ -35,11 +35,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 futures-util = { version = "0.3", default-features = false }  # the SSE stream (already in the tree via axum)
 # HTML templates, embedded with include_str!
 minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "multi_template", "macros"] }
-# passkeys: ES256 and Ed25519 signature checks and SHA-256 (pure Rust, so the
-# static musl build needs no OpenSSL; see PLAN.md decision 31)
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
-ed25519-dalek = "3"
+# session and setup-token hashes
 sha2 = "0.11"
+# passkey registration and login (pure Rust: RustCrypto underneath, no OpenSSL)
+webauthn-rs = { version = "0.6.2", default-features = false }
 
 [profile.release]
 lto = "thin"
@@ -47,5 +46,7 @@ strip = true
 codegen-units = 1
 
 [dev-dependencies]
+# the software passkey that signs in the web tests
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 # drive the web router in tests without a socket (already in the tree via axum)
 tower = { version = "0.5", features = ["util"] }

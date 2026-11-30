@@ -24,22 +24,34 @@ function say(msg) {
   if (s) s.textContent = msg;
 }
 
+// webauthn-rs sends binary fields base64url-encoded; the browser API
+// wants ArrayBuffers, and its answer goes back the same way.
+function withBuffers(pk) {
+  pk.challenge = unb64(pk.challenge);
+  if (pk.user) pk.user.id = unb64(pk.user.id);
+  for (const c of pk.excludeCredentials || []) c.id = unb64(c.id);
+  for (const c of pk.allowCredentials || []) c.id = unb64(c.id);
+  return pk;
+}
+
+function asJson(cred) {
+  const r = cred.response;
+  const response = { clientDataJSON: b64(r.clientDataJSON) };
+  if (r.attestationObject) response.attestationObject = b64(r.attestationObject);
+  if (r.authenticatorData) {
+    response.authenticatorData = b64(r.authenticatorData);
+    response.signature = b64(r.signature);
+    response.userHandle = r.userHandle ? b64(r.userHandle) : null;
+  }
+  return { id: cred.id, rawId: b64(cred.rawId), type: cred.type, response,
+           extensions: cred.getClientExtensionResults() };
+}
+
 async function login() {
   try {
     const o = await post("/login/options");
-    const cred = await navigator.credentials.get({ publicKey: {
-      challenge: unb64(o.challenge),
-      rpId: o.rpId,
-      allowCredentials: o.allow.map((id) => ({ type: "public-key", id: unb64(id) })),
-      userVerification: "preferred",
-      timeout: 120000,
-    }});
-    await post("/login/verify", {
-      id: cred.id,
-      clientDataJSON: b64(cred.response.clientDataJSON),
-      authenticatorData: b64(cred.response.authenticatorData),
-      signature: b64(cred.response.signature),
-    });
+    const cred = await navigator.credentials.get({ publicKey: withBuffers(o.publicKey) });
+    await post("/login/verify", { ceremony: o.ceremony, credential: asJson(cred) });
     location.href = "/";
   } catch (e) { say(e.message); }
 }
@@ -47,22 +59,10 @@ async function login() {
 async function register(prefix, token) {
   try {
     const name = document.getElementById("name").value;
-    const o = await post(prefix + "/options", { token });
-    const cred = await navigator.credentials.create({ publicKey: {
-      challenge: unb64(o.challenge),
-      rp: { id: o.rpId, name: "borg-cube" },
-      user: { id: unb64(o.userId), name: "borg-cube: " + name, displayName: "borg-cube: " + name },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }],
-      excludeCredentials: o.exclude.map((id) => ({ type: "public-key", id: unb64(id) })),
-      authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
-      attestation: "none",
-      timeout: 120000,
-    }});
-    const r = await post(prefix + "/verify", {
-      token, name,
-      clientDataJSON: b64(cred.response.clientDataJSON),
-      attestationObject: b64(cred.response.attestationObject),
-    });
+    const o = await post(prefix + "/options", { token, name });
+    const cred = await navigator.credentials.create({ publicKey: withBuffers(o.publicKey) });
+    const r = await post(prefix + "/verify",
+                         { token, name, ceremony: o.ceremony, credential: asJson(cred) });
     const pre = document.getElementById("snippet");
     pre.textContent = r.snippet;
     pre.hidden = false;

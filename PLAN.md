@@ -367,9 +367,8 @@ exclude = [
 origin = "https://backup.example.com"       # required: what the browser sees; sets the RP ID
 
 [[web.passkeys]]                            # paste from the setup page; none = setup mode
-name          = "yubikey-5c"
-credential_id = "base64url…"
-public_key    = "base64url-COSE…"           # public half only; not a secret
+name    = "yubikey-5c"
+passkey = "base64url…"                      # public key and credential id; not a secret
 
 [repos.laptop]                              # local: /srv/borg/laptop
                                             # passphrase: secret borg-cube-passphrase-laptop
@@ -584,9 +583,9 @@ The UI can mount any archive on a client and shows run logs (file names),
 so every page except the login and setup pages requires a session. A reverse proxy is assumed for TLS, **not**
 for auth.
 
-- **Passkeys are in the TOML** (`[[web.passkeys]]`): name, credential
-  ID, COSE public key. All of these are public, so the config file stays
-  secret-free. The sign counter, for hardware keys that keep one, is stored
+- **Passkeys are in the TOML** (`[[web.passkeys]]`): a name and
+  `webauthn-rs`'s serialized `Passkey` (credential ID and public key),
+  base64url. All of it is public, so the config file stays secret-free. The sign counter, for hardware keys that keep one, is stored
   in SQLite keyed by credential ID. Synced passkeys always report 0, and that
   is accepted.
 - **Setup mode** (no passkeys configured):
@@ -613,15 +612,14 @@ for auth.
   SameSite=Strict`), stored server-side in SQLite, with idle and absolute
   expiry. State-changing actions are POST-only, and the server checks that
   `Origin` equals the configured origin.
-- **Library:** none. `webauthn-rs` needs OpenSSL, which complicates the
-  static musl build, so `src/web/webauthn.rs` does the small part needed:
-  "none" attestation, ES256 (P-256) and Ed25519 signatures (`p256`,
-  `ed25519-dalek`), a minimal CBOR reader, and checks of type, challenge
-  (single use, 5 min), origin, RP ID hash, user presence and the sign
-  counter. RS256 isn't offered, so a Windows Hello authenticator that only
-  does RS256 can't register; every common passkey provider and security
-  key does ES256. The TOML's `public_key` is the authenticator's COSE key,
-  base64url; the config validation decodes it.
+- **Library:** `webauthn-rs` (0.6 is pure Rust, on RustCrypto, so the
+  static musl build needs no OpenSSL). It does the ceremonies and every
+  check (challenge, origin, RP ID, user verification, signatures; ES256
+  and RS256). borg-cube's `src/web/webauthn.rs` is glue: the ceremony
+  state lives in memory, single use, for 5 minutes; the sign counter is
+  checked against SQLite (`webauthn-rs` would compare it with the
+  config's copy, which never changes); and the config validation decodes
+  each `passkey`.
 
 ## CLI
 
@@ -917,7 +915,7 @@ src/
                      config live reload
   web/mod.rs         axum routes, auth guard, actions, SSE
   web/pages.rs       pages (templates in web/templates, JS + CSS in web/static)
-  web/webauthn.rs    passkey registration and assertion checks
+  web/webauthn.rs    glue around webauthn-rs (passkeys in the TOML, counters)
 tests/integration/   podman scripts (lib.sh, m1/m2/m6/m7/m8/m9.sh): server, client, offsite
 .github/workflows/   ci.yml, image.yml
 .github/dependabot.yml
@@ -1254,9 +1252,9 @@ Made:
 30. The binary is built in `rust:alpine` (local tests, CI and the image), so
     the bundled SQLite compiles against musl without a cross toolchain.
 
-31. Passkeys are verified by borg-cube's own small WebAuthn code (ES256 and
-    Ed25519, "none" attestation) instead of `webauthn-rs`, to keep OpenSSL
-    out of the static build. No htmx: plain forms and a little vanilla JS.
+31. Passkeys are verified by `webauthn-rs` (pure Rust since 0.6, so no
+    OpenSSL in the static build); borg-cube keeps only the glue and the
+    SQLite sign counter. No htmx: plain forms and a little vanilla JS.
 
 32. borg 2 repos use `serve --rest --permissions no-delete`, so the server
     refuses a client's deletes outright; `migrate` re-chunks (borg 2 has no

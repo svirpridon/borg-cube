@@ -22,6 +22,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use webauthn_rs::prelude::{
+    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, Uuid, Webauthn,
+};
+
 use crate::config::Config;
 use crate::daemon::{Daemon, now};
 use crate::ipc::{self, Request};
@@ -42,15 +47,15 @@ struct Setup {
     issued: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Ceremony {
-    Register,
-    Login,
+/// A passkey ceremony between its options and its verify request.
+enum Pending {
+    Register(PasskeyRegistration),
+    Login(PasskeyAuthentication),
 }
 
 pub struct WebState {
     setup: Mutex<Option<Setup>>,
-    challenges: Mutex<HashMap<String, (Ceremony, u64)>>,
+    ceremonies: Mutex<HashMap<String, (Pending, u64)>>,
 }
 
 fn new_setup() -> Setup {
@@ -83,7 +88,7 @@ impl WebState {
     pub fn new(cfg: &Config) -> WebState {
         WebState {
             setup: Mutex::new(cfg.web.passkeys.is_empty().then(new_setup)),
-            challenges: Mutex::default(),
+            ceremonies: Mutex::default(),
         }
     }
 
@@ -141,23 +146,24 @@ impl WebState {
                 .is_some_and(|s| now() <= s.issued + SETUP_TTL && same(&s.token, token))
     }
 
-    fn challenge(&self, c: Ceremony) -> String {
-        let ch = webauthn::b64(&webauthn::random::<32>());
-        let mut m = self.challenges.lock().expect("lock");
+    /// Hold a ceremony's state (the challenge) for its verify request.
+    fn begin(&self, p: Pending) -> String {
+        let id = webauthn::b64(&webauthn::random::<16>());
+        let mut m = self.ceremonies.lock().expect("lock");
         let t = now();
         m.retain(|_, (_, exp)| *exp > t);
         if m.len() < 1000 {
-            m.insert(ch.clone(), (c, t + CHALLENGE_TTL));
+            m.insert(id.clone(), (p, t + CHALLENGE_TTL));
         }
-        ch
+        id
     }
 
-    /// Single use: a challenge is gone once checked.
-    fn take_challenge(&self, ch: &str, c: Ceremony) -> bool {
-        matches!(
-            self.challenges.lock().expect("lock").remove(ch),
-            Some((kind, exp)) if kind == c && exp >= now()
-        )
+    /// Single use: a ceremony is gone once its verify request comes.
+    fn take(&self, id: &str) -> Option<Pending> {
+        match self.ceremonies.lock().expect("lock").remove(id) {
+            Some((p, exp)) if exp >= now() => Some(p),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -279,28 +285,12 @@ async fn guard(State(d): State<Arc<Daemon>>, req: HttpRequest, next: Next) -> Re
 
 // ---------------------------------------------------------------- passkeys
 
-#[derive(Serialize)]
-struct CreateOptions {
-    challenge: String,
-    #[serde(rename = "rpId")]
-    rp_id: String,
-    #[serde(rename = "userId")]
-    user_id: String,
-    exclude: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct GetOptions {
-    challenge: String,
-    #[serde(rename = "rpId")]
-    rp_id: String,
-    allow: Vec<String>,
-}
-
 #[derive(Deserialize)]
-struct TokenBody {
+struct OptionsBody {
     #[serde(default)]
     token: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -309,21 +299,17 @@ struct RegisterBody {
     token: String,
     #[serde(default)]
     name: String,
-    #[serde(rename = "clientDataJSON")]
-    client_data_json: String,
-    #[serde(rename = "attestationObject")]
-    attestation_object: String,
+    ceremony: String,
+    credential: RegisterPublicKeyCredential,
 }
 
 #[derive(Deserialize)]
 struct LoginBody {
-    id: String,
-    #[serde(rename = "clientDataJSON")]
-    client_data_json: String,
-    #[serde(rename = "authenticatorData")]
-    authenticator_data: String,
-    signature: String,
+    ceremony: String,
+    credential: PublicKeyCredential,
 }
+
+const EXPIRED: &str = "unknown or expired challenge; reload and try again";
 
 fn bad(msg: impl Into<String>) -> Response {
     (
@@ -333,19 +319,44 @@ fn bad(msg: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn create_options(d: &Daemon) -> Json<CreateOptions> {
+fn relying_party(cfg: &Config) -> Result<Webauthn, String> {
+    let origin = cfg.web.origin.trim_end_matches('/');
+    webauthn::relying_party(origin, &rp_id(origin))
+}
+
+/// The configured passkeys (the config validation decoded them already).
+fn passkeys(cfg: &Config) -> Vec<(&str, Passkey)> {
+    cfg.web
+        .passkeys
+        .iter()
+        .filter_map(|p| Some((p.name.as_str(), webauthn::decode_passkey(&p.passkey).ok()?)))
+        .collect()
+}
+
+/// The browser's options, plus the id its verify request sends back.
+fn with_ceremony(id: String, options: impl Serialize) -> Response {
+    let mut v = serde_json::to_value(options).expect("serializable");
+    v["ceremony"] = id.into();
+    Json(v).into_response()
+}
+
+fn create_options(d: &Daemon, name: &str) -> Response {
     let cfg = d.config();
-    Json(CreateOptions {
-        challenge: d.web.challenge(Ceremony::Register),
-        rp_id: rp_id(&cfg.web.origin),
-        user_id: webauthn::b64(&webauthn::random::<16>()),
-        exclude: cfg
-            .web
-            .passkeys
-            .iter()
-            .map(|p| p.credential_id.clone())
-            .collect(),
-    })
+    let rp = match relying_party(&cfg) {
+        Ok(rp) => rp,
+        Err(e) => return bad(e),
+    };
+    let exclude = passkeys(&cfg)
+        .into_iter()
+        .map(|(_, p)| p.cred_id().clone())
+        .collect();
+    // A fresh user handle per passkey: nothing to link them by.
+    let user = Uuid::from_bytes(webauthn::random::<16>());
+    let label = format!("borg-cube: {}", clean_name(name));
+    match rp.start_passkey_registration(user, &label, &label, Some(exclude)) {
+        Ok((options, state)) => with_ceremony(d.web.begin(Pending::Register(state)), options),
+        Err(e) => bad(e.to_string()),
+    }
 }
 
 /// A passkey name for the TOML: letters, digits and a little punctuation.
@@ -361,43 +372,34 @@ fn clean_name(n: &str) -> String {
 
 fn finish_register(d: &Daemon, b: &RegisterBody) -> Response {
     let cfg = d.config();
-    let origin = cfg.web.origin.trim_end_matches('/');
-    let rp = rp_id(origin);
-    let e = webauthn::Expect {
-        kind: "webauthn.create",
-        origin,
-        rp_id: &rp,
+    let Some(Pending::Register(state)) = d.web.take(&b.ceremony) else {
+        return bad(EXPIRED);
     };
-    let result = (|| {
-        let cd = webauthn::unb64(&b.client_data_json)?;
-        let ch = webauthn::client_data(&cd, &e)?;
-        if !d.web.take_challenge(&ch, Ceremony::Register) {
-            return Err("unknown or expired challenge; reload and try again".to_string());
-        }
-        webauthn::register(&webauthn::unb64(&b.attestation_object)?, &e)
-    })();
+    let result = relying_party(&cfg).and_then(|rp| {
+        rp.finish_passkey_registration(&b.credential, &state)
+            .map_err(|e| format!("registration refused: {e}"))
+    });
     match result {
-        Ok(r) => {
+        Ok(pk) => {
+            let name = clean_name(&b.name);
             let snippet = format!(
-                "[[web.passkeys]]\nname          = \"{}\"\ncredential_id = \"{}\"\npublic_key    = \"{}\"\n",
-                clean_name(&b.name),
-                r.credential_id,
-                r.public_key
+                "[[web.passkeys]]\nname    = \"{name}\"\npasskey = \"{}\"\n",
+                webauthn::encode_passkey(&pk)
             );
-            info!(name = %clean_name(&b.name), "passkey registered; waiting for it to be added to the config");
+            info!(%name, "passkey registered; waiting for it to be added to the config");
             Json(serde_json::json!({ "snippet": snippet })).into_response()
         }
         Err(e) => bad(e),
     }
 }
 
-async fn setup_options(State(d): State<Arc<Daemon>>, Json(b): Json<TokenBody>) -> Response {
+async fn setup_options(State(d): State<Arc<Daemon>>, Json(b): Json<OptionsBody>) -> Response {
     if !d.web.setup_token_ok(&d.config(), &b.token) {
         return bad(
             "the setup link is invalid or expired (run `borg-cube msg setup-url` for a new one)",
         );
     }
-    create_options(&d).into_response()
+    create_options(&d, &b.name)
 }
 
 async fn setup_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody>) -> Response {
@@ -409,8 +411,8 @@ async fn setup_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody>)
     finish_register(&d, &b)
 }
 
-async fn passkey_options(State(d): State<Arc<Daemon>>) -> Response {
-    create_options(&d).into_response()
+async fn passkey_options(State(d): State<Arc<Daemon>>, Json(b): Json<OptionsBody>) -> Response {
+    create_options(&d, &b.name)
 }
 
 async fn passkey_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody>) -> Response {
@@ -419,62 +421,50 @@ async fn passkey_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody
 
 async fn login_options(State(d): State<Arc<Daemon>>) -> Response {
     let cfg = d.config();
-    if cfg.web.passkeys.is_empty() {
+    let keys: Vec<Passkey> = passkeys(&cfg).into_iter().map(|(_, p)| p).collect();
+    if keys.is_empty() {
         return bad(
             "no passkey is configured yet: use the setup link from the log (or `borg-cube msg setup-url`)",
         );
     }
-    Json(GetOptions {
-        challenge: d.web.challenge(Ceremony::Login),
-        rp_id: rp_id(&cfg.web.origin),
-        allow: cfg
-            .web
-            .passkeys
-            .iter()
-            .map(|p| p.credential_id.clone())
-            .collect(),
-    })
-    .into_response()
+    let started = relying_party(&cfg).and_then(|rp| {
+        rp.start_passkey_authentication(&keys)
+            .map_err(|e| e.to_string())
+    });
+    match started {
+        Ok((options, state)) => with_ceremony(d.web.begin(Pending::Login(state)), options),
+        Err(e) => bad(e),
+    }
 }
 
 async fn login_verify(State(d): State<Arc<Daemon>>, Json(b): Json<LoginBody>) -> Response {
     let cfg = d.config();
-    let origin = cfg.web.origin.trim_end_matches('/');
-    let rp = rp_id(origin);
-    let e = webauthn::Expect {
-        kind: "webauthn.get",
-        origin,
-        rp_id: &rp,
-    };
-    let Some(pk) = cfg.web.passkeys.iter().find(|p| p.credential_id == b.id) else {
-        return bad("unknown passkey");
+    let Some(Pending::Login(state)) = d.web.take(&b.ceremony) else {
+        return bad(EXPIRED);
     };
     let result = (|| {
-        let cd = webauthn::unb64(&b.client_data_json)?;
-        let ch = webauthn::client_data(&cd, &e)?;
-        if !d.web.take_challenge(&ch, Ceremony::Login) {
-            return Err("unknown or expired challenge; reload and try again".to_string());
-        }
-        let stored = d.db.passkey_counter(&pk.credential_id)?;
-        webauthn::assert(
-            &pk.public_key,
-            &webauthn::unb64(&b.authenticator_data)?,
-            &cd,
-            &webauthn::unb64(&b.signature)?,
-            stored,
-            &e,
-        )
+        let r = relying_party(&cfg)?
+            .finish_passkey_authentication(&b.credential, &state)
+            .map_err(|e| format!("login refused: {e}"))?;
+        let name = passkeys(&cfg)
+            .into_iter()
+            .find(|(_, p)| p.cred_id() == r.cred_id())
+            .map(|(n, _)| n.to_string())
+            .ok_or("unknown passkey")?;
+        // webauthn-rs checks the counter against the config's copy, which
+        // never changes; the one that counts is in SQLite.
+        let id = webauthn::b64(r.cred_id());
+        webauthn::check_counter(d.db.passkey_counter(&id)?, r.counter())?;
+        d.db.set_passkey_counter(&id, r.counter())?;
+        Ok::<_, String>(name)
     })();
     match result {
-        Ok(count) => {
-            if let Err(e) = d.db.set_passkey_counter(&pk.credential_id, count) {
-                warn!("{e}");
-            }
+        Ok(name) => {
             let token = webauthn::b64(&webauthn::random::<32>());
             if let Err(e) = d.db.session_create(&session_hash(&token), now()) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
             }
-            info!(passkey = %pk.name, "web login");
+            info!(passkey = %name, "web login");
             let secure = if cfg.web.origin.starts_with("https://") {
                 "; Secure"
             } else {
@@ -490,7 +480,7 @@ async fn login_verify(State(d): State<Arc<Daemon>>, Json(b): Json<LoginBody>) ->
                 .into_response()
         }
         Err(e) => {
-            warn!(passkey = %pk.name, "web login refused: {e}");
+            warn!("web login refused: {e}");
             bad(e)
         }
     }

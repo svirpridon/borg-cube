@@ -1,9 +1,10 @@
-//! Just enough WebAuthn for passkey login (PLAN.md "Auth"): registration
-//! with "none" attestation, and assertions signed with ES256 (P-256) or
-//! Ed25519. The public half is stored in the TOML as the authenticator's
-//! COSE key, base64url-encoded.
+//! Passkeys (PLAN.md "Auth"), verified by `webauthn-rs`: this module is
+//! the glue. A registered passkey goes into the TOML as `webauthn-rs`'s
+//! serialized `Passkey`, base64url-encoded; the sign counter lives in
+//! SQLite (the config is read-only to borg-cube).
 
 use sha2::{Digest, Sha256};
+use webauthn_rs::prelude::{Passkey, Url, Webauthn, WebauthnBuilder};
 
 // ---------------------------------------------------------------- base64url
 
@@ -64,312 +65,34 @@ pub fn random<const N: usize>() -> [u8; N] {
     b
 }
 
-// ---------------------------------------------------------------- CBOR
+// ---------------------------------------------------------------- glue
 
-/// The parts of CBOR that attestation objects and COSE keys use.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Cbor {
-    Int(i128),
-    Bytes(Vec<u8>),
-    Text(String),
-    Array(Vec<Cbor>),
-    Map(Vec<(Cbor, Cbor)>),
-    Bool(bool),
-    Null,
+/// The relying party for the configured origin; `rp_id` is the origin's host.
+pub fn relying_party(origin: &str, rp_id: &str) -> Result<Webauthn, String> {
+    let url = Url::parse(origin).map_err(|e| format!("{origin}: {e}"))?;
+    WebauthnBuilder::new(rp_id, &url)
+        .and_then(|b| b.rp_name("borg-cube").build())
+        .map_err(|e| format!("{origin}: not usable for passkeys: {e}"))
 }
 
-impl Cbor {
-    pub fn get(&self, key: &Cbor) -> Option<&Cbor> {
-        match self {
-            Cbor::Map(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn get_int(&self, k: i128) -> Option<&Cbor> {
-        self.get(&Cbor::Int(k))
-    }
-    fn get_text(&self, k: &str) -> Option<&Cbor> {
-        self.get(&Cbor::Text(k.into()))
-    }
-    fn int(&self) -> Option<i128> {
-        match self {
-            Cbor::Int(i) => Some(*i),
-            _ => None,
-        }
-    }
-    fn bytes(&self) -> Option<&[u8]> {
-        match self {
-            Cbor::Bytes(b) => Some(b),
-            _ => None,
-        }
-    }
+/// A passkey as the TOML holds it.
+pub fn encode_passkey(p: &Passkey) -> String {
+    b64(&serde_json::to_vec(p).expect("serializable"))
 }
 
-/// Decode one item; returns it and the number of bytes it took.
-pub fn cbor(data: &[u8]) -> Result<(Cbor, usize), String> {
-    decode(data, 0, 0)
+pub fn decode_passkey(s: &str) -> Result<Passkey, String> {
+    let bytes = unb64(s)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("not a passkey: {e}"))
 }
 
-fn decode(d: &[u8], pos: usize, depth: usize) -> Result<(Cbor, usize), String> {
-    if depth > 16 {
-        return Err("CBOR nested too deeply".into());
-    }
-    let err = || "truncated CBOR".to_string();
-    let first = *d.get(pos).ok_or_else(err)?;
-    let major = first >> 5;
-    let info = first & 31;
-    let mut p = pos + 1;
-    let arg: u64 = match info {
-        0..=23 => u64::from(info),
-        24..=27 => {
-            let n = 1usize << (info - 24);
-            let b = d.get(p..p + n).ok_or_else(err)?;
-            p += n;
-            b.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x))
-        }
-        _ => return Err("unsupported CBOR (indefinite length)".into()),
-    };
-    let len = |a: u64| usize::try_from(a).map_err(|_| "CBOR length too large".to_string());
-    let v = match major {
-        0 => Cbor::Int(i128::from(arg)),
-        1 => Cbor::Int(-1 - i128::from(arg)),
-        2 | 3 => {
-            let n = len(arg)?;
-            let b = d
-                .get(p..p.checked_add(n).ok_or_else(err)?)
-                .ok_or_else(err)?;
-            p += n;
-            if major == 2 {
-                Cbor::Bytes(b.to_vec())
-            } else {
-                Cbor::Text(String::from_utf8(b.to_vec()).map_err(|_| "bad CBOR text")?)
-            }
-        }
-        4 => {
-            let n = len(arg)?;
-            let mut items = Vec::new();
-            for _ in 0..n {
-                let (v, used) = decode(d, p, depth + 1)?;
-                p += used;
-                items.push(v);
-            }
-            Cbor::Array(items)
-        }
-        5 => {
-            let n = len(arg)?;
-            let mut items = Vec::new();
-            for _ in 0..n {
-                let (k, used) = decode(d, p, depth + 1)?;
-                p += used;
-                let (v, used) = decode(d, p, depth + 1)?;
-                p += used;
-                items.push((k, v));
-            }
-            Cbor::Map(items)
-        }
-        7 => match info {
-            20 => Cbor::Bool(false),
-            21 => Cbor::Bool(true),
-            22 => Cbor::Null,
-            _ => return Err("unsupported CBOR simple value".into()),
-        },
-        _ => return Err("unsupported CBOR (tag)".into()),
-    };
-    Ok((v, p - pos))
-}
-
-// ---------------------------------------------------------------- keys
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PublicKey {
-    Es256 { sec1: Vec<u8> },
-    Ed25519 { key: [u8; 32] },
-}
-
-/// A COSE_Key: EC2 P-256 with ES256, or OKP Ed25519 with EdDSA.
-pub fn cose_key(bytes: &[u8]) -> Result<PublicKey, String> {
-    let (k, _) = cbor(bytes)?;
-    let kty = k.get_int(1).and_then(Cbor::int);
-    let alg = k.get_int(3).and_then(Cbor::int);
-    let crv = k.get_int(-1).and_then(Cbor::int);
-    let x = k.get_int(-2).and_then(Cbor::bytes);
-    match (kty, alg, crv) {
-        (Some(2), Some(-7), Some(1)) => {
-            let (Some(x), Some(y)) = (x, k.get_int(-3).and_then(Cbor::bytes)) else {
-                return Err("EC2 key without x/y".into());
-            };
-            if x.len() != 32 || y.len() != 32 {
-                return Err("EC2 key with bad coordinates".into());
-            }
-            let mut sec1 = vec![4u8];
-            sec1.extend_from_slice(x);
-            sec1.extend_from_slice(y);
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| "not a P-256 point")?;
-            Ok(PublicKey::Es256 { sec1 })
-        }
-        (Some(1), Some(-8), Some(6)) => {
-            let key: [u8; 32] = x
-                .and_then(|x| x.try_into().ok())
-                .ok_or("Ed25519 key with bad length")?;
-            ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| "bad Ed25519 key")?;
-            Ok(PublicKey::Ed25519 { key })
-        }
-        _ => Err(format!(
-            "unsupported key type (kty {kty:?}, alg {alg:?}): use a passkey with ES256 or Ed25519"
-        )),
-    }
-}
-
-fn verify_sig(key: &PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), String> {
-    match key {
-        PublicKey::Es256 { sec1 } => {
-            use p256::ecdsa::signature::Verifier;
-            let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(sec1).map_err(|_| "bad key")?;
-            let s = p256::ecdsa::Signature::from_der(sig).map_err(|_| "bad signature encoding")?;
-            vk.verify(msg, &s)
-                .map_err(|_| "signature does not verify".into())
-        }
-        PublicKey::Ed25519 { key } => {
-            let vk = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| "bad key")?;
-            let s: [u8; 64] = sig.try_into().map_err(|_| "bad signature length")?;
-            vk.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(&s))
-                .map_err(|_| "signature does not verify".into())
-        }
-    }
-}
-
-// ---------------------------------------------------------------- ceremonies
-
-const FLAG_UP: u8 = 0x01;
-const FLAG_AT: u8 = 0x40;
-
-pub struct AuthData {
-    pub rp_id_hash: [u8; 32],
-    pub flags: u8,
-    pub sign_count: u32,
-    /// Registration only: credential id and COSE key bytes.
-    pub credential: Option<(Vec<u8>, Vec<u8>)>,
-}
-
-pub fn auth_data(d: &[u8]) -> Result<AuthData, String> {
-    if d.len() < 37 {
-        return Err("authenticator data too short".into());
-    }
-    let rp_id_hash: [u8; 32] = d[..32].try_into().expect("32 bytes");
-    let flags = d[32];
-    let sign_count = u32::from_be_bytes(d[33..37].try_into().expect("4 bytes"));
-    let credential = if flags & FLAG_AT != 0 {
-        // aaguid (16), credential id length (2), id, COSE key
-        let rest = &d[37..];
-        if rest.len() < 18 {
-            return Err("attested credential data too short".into());
-        }
-        let n = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
-        let id = rest
-            .get(18..18 + n)
-            .ok_or("credential id truncated")?
-            .to_vec();
-        let key_bytes = &rest[18 + n..];
-        let (_, used) = cbor(key_bytes)?;
-        Some((id, key_bytes[..used].to_vec()))
+/// The sign counter must grow, unless the authenticator doesn't keep one
+/// (always 0). A counter that doesn't grow means a cloned key or a replay.
+pub fn check_counter(stored: u32, now: u32) -> Result<(), String> {
+    if (now == 0 && stored == 0) || now > stored {
+        Ok(())
     } else {
-        None
-    };
-    Ok(AuthData {
-        rp_id_hash,
-        flags,
-        sign_count,
-        credential,
-    })
-}
-
-/// What the server expects of a ceremony.
-pub struct Expect<'a> {
-    /// "webauthn.create" or "webauthn.get".
-    pub kind: &'a str,
-    pub origin: &'a str,
-    pub rp_id: &'a str,
-}
-
-/// Check clientDataJSON; returns the challenge it carries (base64url), for
-/// the caller to match against one it issued.
-pub fn client_data(json: &[u8], e: &Expect) -> Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct C {
-        #[serde(rename = "type")]
-        kind: String,
-        challenge: String,
-        origin: String,
-        #[serde(rename = "crossOrigin", default)]
-        cross_origin: bool,
+        Err("signature counter went backwards: possibly a cloned key".into())
     }
-    let c: C = serde_json::from_slice(json).map_err(|_| "bad clientDataJSON")?;
-    if c.kind != e.kind {
-        return Err(format!("expected {}, got {}", e.kind, c.kind));
-    }
-    if c.origin != e.origin {
-        return Err(format!("origin {} is not {}", c.origin, e.origin));
-    }
-    if c.cross_origin {
-        return Err("cross-origin ceremony".into());
-    }
-    Ok(c.challenge)
-}
-
-fn check_rp(a: &AuthData, e: &Expect) -> Result<(), String> {
-    if a.rp_id_hash != sha256(e.rp_id.as_bytes()) {
-        return Err("the passkey is for another site".into());
-    }
-    if a.flags & FLAG_UP == 0 {
-        return Err("user presence not confirmed".into());
-    }
-    Ok(())
-}
-
-pub struct Registered {
-    pub credential_id: String,
-    pub public_key: String,
-}
-
-/// Registration: check the attestation object (fmt is not verified; we
-/// ask for "none") and pull out the credential.
-pub fn register(attestation_object: &[u8], e: &Expect) -> Result<Registered, String> {
-    let (obj, _) = cbor(attestation_object)?;
-    let ad = obj
-        .get_text("authData")
-        .and_then(Cbor::bytes)
-        .ok_or("attestation without authData")?;
-    let a = auth_data(ad)?;
-    check_rp(&a, e)?;
-    let (id, key) = a.credential.ok_or("no credential in the attestation")?;
-    cose_key(&key)?;
-    Ok(Registered {
-        credential_id: b64(&id),
-        public_key: b64(&key),
-    })
-}
-
-/// Login: verify an assertion against a stored COSE key. Returns the new
-/// signature counter.
-pub fn assert(
-    public_key_b64: &str,
-    authenticator_data: &[u8],
-    client_data_json: &[u8],
-    signature: &[u8],
-    stored_count: u32,
-    e: &Expect,
-) -> Result<u32, String> {
-    let key = cose_key(&unb64(public_key_b64)?)?;
-    let a = auth_data(authenticator_data)?;
-    check_rp(&a, e)?;
-    let mut msg = authenticator_data.to_vec();
-    msg.extend_from_slice(&sha256(client_data_json));
-    verify_sig(&key, &msg, signature)?;
-    // Synced passkeys always say 0; a hardware key's counter must grow.
-    if a.sign_count != 0 && a.sign_count <= stored_count {
-        return Err("signature counter went backwards: possibly a cloned key".into());
-    }
-    Ok(a.sign_count)
 }
 
 #[cfg(test)]
@@ -378,8 +101,13 @@ pub mod soft {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer};
 
+    const FLAG_UP: u8 = 0x01;
+    const FLAG_UV: u8 = 0x04;
+    const FLAG_AT: u8 = 0x40;
+
+    #[derive(Clone)]
     pub struct Authenticator {
-        key: SigningKey,
+        pub key: SigningKey,
         pub id: Vec<u8>,
         pub count: u32,
     }
@@ -445,7 +173,7 @@ pub mod soft {
         pub fn create(&self, rp_id: &str, origin: &str, challenge: &str) -> (Vec<u8>, Vec<u8>) {
             let cd = Self::client_data("webauthn.create", challenge, origin);
             let mut ad = sha256(rp_id.as_bytes()).to_vec();
-            ad.push(FLAG_UP | 0x04 | FLAG_AT);
+            ad.push(FLAG_UP | FLAG_UV | FLAG_AT);
             ad.extend_from_slice(&0u32.to_be_bytes());
             ad.extend_from_slice(&[0u8; 16]);
             ad.extend_from_slice(&(self.id.len() as u16).to_be_bytes());
@@ -471,7 +199,7 @@ pub mod soft {
             self.count += 1;
             let cd = Self::client_data("webauthn.get", challenge, origin);
             let mut ad = sha256(rp_id.as_bytes()).to_vec();
-            ad.push(FLAG_UP | 0x04);
+            ad.push(FLAG_UP | FLAG_UV);
             ad.extend_from_slice(&self.count.to_be_bytes());
             let mut msg = ad.clone();
             msg.extend_from_slice(&sha256(&cd));
@@ -485,17 +213,6 @@ pub mod soft {
 mod tests {
     use super::*;
 
-    const RP: &str = "backup.example.com";
-    const ORIGIN: &str = "https://backup.example.com";
-
-    fn expect(kind: &str) -> Expect<'_> {
-        Expect {
-            kind,
-            origin: ORIGIN,
-            rp_id: RP,
-        }
-    }
-
     #[test]
     fn base64url_round_trips() {
         for n in 0..40 {
@@ -508,67 +225,18 @@ mod tests {
     }
 
     #[test]
-    fn register_then_login() {
-        let mut auth = soft::Authenticator::new();
-        let (cd, obj) = auth.create(RP, ORIGIN, "chal1");
-        assert_eq!(
-            client_data(&cd, &expect("webauthn.create")).unwrap(),
-            "chal1"
-        );
-        let reg = register(&obj, &expect("webauthn.create")).unwrap();
-        assert_eq!(reg.credential_id, b64(&auth.id));
-
-        let (cd, ad, sig) = auth.get(RP, ORIGIN, "chal2");
-        assert_eq!(client_data(&cd, &expect("webauthn.get")).unwrap(), "chal2");
-        let n = assert(&reg.public_key, &ad, &cd, &sig, 0, &expect("webauthn.get")).unwrap();
-        assert_eq!(n, 1);
-
-        // replayed (counter not larger)
-        assert!(assert(&reg.public_key, &ad, &cd, &sig, 1, &expect("webauthn.get")).is_err());
-        // tampered client data
-        let mut bad = cd.clone();
-        bad[5] ^= 1;
-        assert!(assert(&reg.public_key, &ad, &bad, &sig, 0, &expect("webauthn.get")).is_err());
-        // another site's passkey
-        let (cd, ad, sig) = auth.get("evil.example.com", ORIGIN, "c");
-        assert!(
-            assert(&reg.public_key, &ad, &cd, &sig, 0, &expect("webauthn.get"))
-                .unwrap_err()
-                .contains("another site")
-        );
-        // another key
-        let other = soft::Authenticator::new();
-        let (cd, ad, sig) = auth.get(RP, ORIGIN, "c");
-        assert!(
-            assert(
-                &b64(&other.cose()),
-                &ad,
-                &cd,
-                &sig,
-                0,
-                &expect("webauthn.get")
-            )
-            .is_err()
-        );
+    fn counters() {
+        assert!(check_counter(0, 0).is_ok());
+        assert!(check_counter(4, 5).is_ok());
+        assert!(check_counter(5, 5).is_err());
+        assert!(check_counter(5, 0).is_err());
     }
 
     #[test]
-    fn client_data_checks() {
-        let cd = br#"{"type":"webauthn.get","challenge":"c","origin":"https://evil.example.com"}"#;
-        assert!(
-            client_data(cd, &expect("webauthn.get"))
-                .unwrap_err()
-                .contains("origin")
-        );
-        let cd =
-            br#"{"type":"webauthn.create","challenge":"c","origin":"https://backup.example.com"}"#;
-        assert!(client_data(cd, &expect("webauthn.get")).is_err());
-    }
-
-    #[test]
-    fn cbor_rejects_garbage() {
-        assert!(cbor(&[0x5f]).is_err()); // indefinite bytes
-        assert!(cbor(&[0x58, 10, 1, 2]).is_err()); // truncated
-        assert!(cose_key(&[0xa0]).is_err()); // empty map
+    fn origins() {
+        assert!(relying_party("https://backup.example.com", "backup.example.com").is_ok());
+        assert!(relying_party("http://localhost:8484", "localhost").is_ok());
+        assert!(relying_party("https://backup.example.com", "evil.example.com").is_err());
+        assert!(decode_passkey("e30").is_err()); // "{}"
     }
 }

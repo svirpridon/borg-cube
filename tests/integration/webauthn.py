@@ -41,7 +41,7 @@ if cmd == "register":
     base, origin, token, name = sys.argv[3:7]
     key = ec.generate_private_key(ec.SECP256R1())
     cred_id = os.urandom(16)
-    o, _ = post(base, origin, "/setup/options", {"token": token})
+    o, _ = post(base, origin, "/setup/options", {"token": token, "name": name})
     nums = key.public_key().public_numbers()
     cose = (head(5, 5) + cint(1) + cint(2) + cint(3) + cint(-7) + cint(-1) + cint(1)
             + cint(-2) + cbytes(nums.x.to_bytes(32, "big")) + cint(-3) + cbytes(nums.y.to_bytes(32, "big")))
@@ -49,9 +49,10 @@ if cmd == "register":
         + struct.pack(">H", len(cred_id)) + cred_id + cose
     att = head(5, 3) + ctext("fmt") + ctext("none") + ctext("attStmt") + head(5, 0) \
         + ctext("authData") + cbytes(ad)
-    cd = client_data("webauthn.create", o["challenge"], origin)
+    cd = client_data("webauthn.create", o["publicKey"]["challenge"], origin)
     r, _ = post(base, origin, "/setup/verify", {"token": token, "name": name,
-        "clientDataJSON": b64(cd), "attestationObject": b64(att)})
+        "ceremony": o["ceremony"], "credential": {"id": b64(cred_id), "rawId": b64(cred_id),
+        "type": "public-key", "response": {"clientDataJSON": b64(cd), "attestationObject": b64(att)}}})
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                             serialization.NoEncryption()).decode()
     json.dump({"key": pem, "id": b64(cred_id), "count": 0}, open(state_file, "w"))
@@ -63,9 +64,10 @@ elif cmd == "login":
     o, _ = post(base, origin, "/login/options", {})
     st["count"] += 1
     ad = rp_hash(origin) + bytes([0x05]) + struct.pack(">I", st["count"])
-    cd = client_data("webauthn.get", o["challenge"], origin)
+    cd = client_data("webauthn.get", o["publicKey"]["challenge"], origin)
     sig = key.sign(ad + hashlib.sha256(cd).digest(), ec.ECDSA(hashes.SHA256()))
-    _, headers = post(base, origin, "/login/verify", {"id": st["id"], "clientDataJSON": b64(cd),
-        "authenticatorData": b64(ad), "signature": b64(sig)})
+    _, headers = post(base, origin, "/login/verify", {"ceremony": o["ceremony"], "credential": {
+        "id": st["id"], "rawId": st["id"], "type": "public-key", "response": {
+        "clientDataJSON": b64(cd), "authenticatorData": b64(ad), "signature": b64(sig)}}})
     json.dump(st, open(state_file, "w"))
     print(headers["set-cookie"].split(";")[0])
