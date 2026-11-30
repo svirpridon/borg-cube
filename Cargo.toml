@@ -40,6 +40,14 @@ sha2 = "0.11"
 # passkey registration and login (pure Rust: RustCrypto underneath, no OpenSSL)
 webauthn-rs = { version = "0.6.2", default-features = false }
 shlex = "2"
+# base64url for tokens and passkeys in the TOML (already in the tree via webauthn-rs)
+base64 = "0.23"
+# random tokens and ids from the OS (already in the tree via RustCrypto)
+getrandom = "0.4"
+# constant-time compare of the setup token (already in the tree via RustCrypto)
+subtle = "2.6"
+# escaping UI messages into a redirect URL (already in the tree via axum)
+form_urlencoded = "1.2"
 
 [profile.release]
 lto = "thin"
@@ -49,5 +57,7 @@ codegen-units = 1
 [dev-dependencies]
 # the software passkey that signs in the web tests
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+# CBOR for the test passkey (already in the tree via webauthn-rs)
+serde_cbor_2 = "0.13"
 # drive the web router in tests without a socket (already in the tree via axum)
 tower = { version = "0.5", features = ["util"] }

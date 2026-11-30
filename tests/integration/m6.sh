@@ -70,7 +70,7 @@ x bc-server sh -c "curl -s -N -H 'cookie: $cookie' $origin/events > /tmp/events.
 sleep 1
 loc=$(x bc-server curl -s -o /dev/null -w '%{redirect_url}' -X POST -H "origin: $origin" -H "cookie: $cookie" \
   -d 'action=run&host=laptop&back=/' $origin/action)
-check "'Back up now' starts a run through the daemon ($loc)" grep -q 'msg=run%3A%20started' <<<"$loc"
+check "'Back up now' starts a run through the daemon ($loc)" grep -q 'msg=run%3A+started' <<<"$loc"
 check "msg runs shows it" grep -q '"host":"laptop","repo":"laptop","kind":"create"' <<<"$(json runs)"
 check "a forged cookie can't act" \
   test "$(web -X POST -H "origin: $origin" -H 'cookie: bc_session=forged' -d 'action=run&host=laptop' $origin/action)" = 401
