@@ -4,6 +4,7 @@
 //! due the same way on their own `check_schedule`.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::{Local, TimeZone};
@@ -12,7 +13,6 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Host, WakeOnLan};
 use crate::daemon::{Daemon, now};
-use crate::hostkeys;
 use crate::maint::Op;
 use crate::ssh::{self, Target};
 
@@ -68,15 +68,12 @@ pub fn check_due(schedule: &str, now: u64, last_check: Option<u64>, first_seen: 
 pub async fn run(d: Arc<Daemon>) {
     let mut shutdown = d.shutdown_signal();
     loop {
-        d.sched_ticked();
+        d.sched_tick.store(now(), Ordering::SeqCst);
         tick(&d);
         tokio::select! {
             _ = tokio::time::sleep(TICK) => {}
-            _ = d.sched_wakeup() => {}
+            _ = d.sched_wake.notified() => {}
             _ = shutdown.changed() => return,
-        }
-        if *shutdown.borrow() {
-            return;
         }
     }
 }
@@ -84,7 +81,7 @@ pub async fn run(d: Arc<Daemon>) {
 fn tick(d: &Arc<Daemon>) {
     let cfg = d.config();
     let now = now();
-    let targets = d.target_states();
+    let targets = d.db.target_states().unwrap_or_default();
     for host in cfg.hosts.values() {
         let due: Vec<String> = host
             .repos
@@ -139,12 +136,7 @@ fn tick(d: &Arc<Daemon>) {
 }
 
 async fn probe_with_wake(host: &Host) -> Result<(), String> {
-    let t = Target {
-        user: host.ssh.user.clone(),
-        host: host.ssh.host.clone(),
-        port: host.ssh.port,
-        alias: hostkeys::host_alias(&host.name),
-    };
+    let t = Target::host(host);
     let first = ssh::probe(&t).await;
     let Some(wol) = &host.wake_on_lan else {
         return first;

@@ -6,16 +6,14 @@ pub mod webauthn;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Form, Json, Request as HttpRequest, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -177,11 +175,10 @@ impl WebState {
 // ---------------------------------------------------------------- server
 
 pub async fn start(d: Arc<Daemon>) -> Result<JoinHandle<()>, String> {
-    let addr = paths::web_addr();
+    let addr = paths::WEB_ADDR;
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("web listener {addr}: {e}"))?;
-    d.web_bound.store(true, Ordering::SeqCst);
     info!(%addr, origin = %d.config().web.origin, "web UI listening");
     let app = router(d);
     Ok(tokio::spawn(async move {
@@ -614,18 +611,6 @@ async fn events(
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-pub(crate) fn html(body: String) -> Response {
-    Html(body).into_response()
-}
-
-pub(crate) fn text(status: StatusCode, s: impl Into<String>) -> Response {
-    (status, s.into()).into_response()
-}
-
-pub(crate) fn asset(ctype: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, ctype)], Body::from(body)).into_response()
 }
 
 #[cfg(test)]

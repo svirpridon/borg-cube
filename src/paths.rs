@@ -40,10 +40,7 @@ pub fn repos_dir() -> PathBuf {
 }
 
 pub fn control_socket() -> PathBuf {
-    match std::env::var_os("BORG_CUBE_SOCKET") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => runtime_dir().join("control.sock"),
-    }
+    runtime_dir().join("control.sock")
 }
 
 pub fn ssh_key() -> PathBuf {
@@ -58,11 +55,5 @@ pub fn passphrase_secret(repo: &str) -> String {
     format!("borg-cube-passphrase-{repo}")
 }
 
-/// The web UI's listen address (8484 in the container; `BORG_CUBE_WEB_ADDR`
-/// overrides it for local development).
-pub fn web_addr() -> String {
-    match std::env::var("BORG_CUBE_WEB_ADDR") {
-        Ok(a) if !a.is_empty() => a,
-        _ => "0.0.0.0:8484".into(),
-    }
-}
+/// The web UI's listen address.
+pub const WEB_ADDR: &str = "0.0.0.0:8484";

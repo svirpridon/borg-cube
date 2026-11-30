@@ -3,15 +3,16 @@
 //! output may change.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 
-use crate::daemon::{VERSION, fmt_time, now};
-use crate::ipc::{Event, MountInfo, Reply, Request, Response, RunInfo, RunStatus, Status};
+use crate::daemon::{BUILD, fmt_bytes, fmt_secs, fmt_time, now};
+use crate::ipc::{
+    Envelope, Event, MountInfo, Reply, Request, Response, RunInfo, RunStatus, Status,
+};
 use crate::paths;
 
 pub const EXIT_FAILED: i32 = 1;
@@ -164,7 +165,7 @@ enum MsgCmd {
     SetupUrl,
     /// Liveness probe for the container healthcheck; exit 0 or 1.
     Health,
-    /// CLI and daemon versions.
+    /// The daemon's version and build.
     Version,
     /// Stream events until interrupted.
     EventStream,
@@ -196,7 +197,7 @@ async fn connect(req: &Request) -> Result<(Conn, Reply), ClientError> {
         ))
     })?;
     let (rd, mut wr) = stream.into_split();
-    let mut line = serde_json::to_string(req).expect("serializable");
+    let mut line = serde_json::to_string(&envelope(req)).expect("serializable");
     line.push('\n');
     wr.write_all(line.as_bytes())
         .await
@@ -211,25 +212,24 @@ async fn connect(req: &Request) -> Result<(Conn, Reply), ClientError> {
     Ok((Conn { lines, _wr: wr }, reply))
 }
 
+fn envelope(req: &Request) -> Envelope {
+    Envelope {
+        build: BUILD.into(),
+        request: req.clone(),
+    }
+}
+
 async fn request(req: &Request) -> Result<Response, ClientError> {
     let (_, reply) = connect(req).await?;
     reply.map_err(ClientError::Other)
 }
 
 async fn events(conn: &mut Conn) -> Option<Event> {
-    loop {
-        match conn.lines.next_line().await {
-            Ok(Some(l)) => match serde_json::from_str::<Event>(&l) {
-                Ok(e) => return Some(e),
-                Err(_) => continue, // a newer daemon's event we don't know
-            },
-            _ => return None,
-        }
-    }
+    let line = conn.lines.next_line().await.ok()??;
+    serde_json::from_str(&line).ok()
 }
 
 fn to_request(cmd: &MsgCmd) -> (Request, bool) {
-    let r = |repo: &String| repo.clone();
     match cmd {
         MsgCmd::Status => (Request::Status, false),
         MsgCmd::Runs { host, repo, limit } => (
@@ -249,7 +249,7 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
             wait.wait,
         ),
         MsgCmd::Cancel { run } => (Request::Cancel { run: run.clone() }, false),
-        MsgCmd::Archives { repo } => (Request::Archives { repo: r(repo) }, false),
+        MsgCmd::Archives { repo } => (Request::Archives { repo: repo.clone() }, false),
         MsgCmd::Mounts => (Request::Mounts, false),
         MsgCmd::Mount {
             host,
@@ -284,13 +284,13 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
             },
             false,
         ),
-        MsgCmd::Init { repo, wait } => (Request::Init { repo: r(repo) }, wait.wait),
-        MsgCmd::Prune { repo, wait } => (Request::Prune { repo: r(repo) }, wait.wait),
-        MsgCmd::Compact { repo, wait } => (Request::Compact { repo: r(repo) }, wait.wait),
-        MsgCmd::Check { repo, wait } => (Request::Check { repo: r(repo) }, wait.wait),
+        MsgCmd::Init { repo, wait } => (Request::Init { repo: repo.clone() }, wait.wait),
+        MsgCmd::Prune { repo, wait } => (Request::Prune { repo: repo.clone() }, wait.wait),
+        MsgCmd::Compact { repo, wait } => (Request::Compact { repo: repo.clone() }, wait.wait),
+        MsgCmd::Check { repo, wait } => (Request::Check { repo: repo.clone() }, wait.wait),
         MsgCmd::Reindex { repo, wait } => (Request::Reindex { repo: repo.clone() }, wait.wait),
-        MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: r(repo) }, wait.wait),
-        MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: r(repo) }, wait.wait),
+        MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: repo.clone() }, wait.wait),
+        MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: repo.clone() }, wait.wait),
         MsgCmd::Restore {
             host,
             repo,
@@ -308,7 +308,7 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
             },
             wait.wait,
         ),
-        MsgCmd::Migrate { repo, wait } => (Request::Migrate { repo: r(repo) }, wait.wait),
+        MsgCmd::Migrate { repo, wait } => (Request::Migrate { repo: repo.clone() }, wait.wait),
         MsgCmd::Reload => (Request::Reload, false),
         MsgCmd::SetupUrl => (Request::SetupUrl, false),
         MsgCmd::Health => (Request::Health, false),
@@ -320,7 +320,10 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
 pub async fn main(args: MsgArgs) -> i32 {
     let (req, wait) = to_request(&args.cmd);
     if args.print_request {
-        println!("{}", serde_json::to_string(&req).expect("serializable"));
+        println!(
+            "{}",
+            serde_json::to_string(&envelope(&req)).expect("serializable")
+        );
         return 0;
     }
     let result = match args.cmd {
@@ -377,12 +380,9 @@ async fn version(json: bool) -> Result<i32, ClientError> {
         return Err(ClientError::Other("unexpected reply".into()));
     };
     if json {
-        println!("{}", serde_json::json!({"cli": VERSION, "daemon": version}));
+        println!("{}", serde_json::json!({ "version": version }));
     } else {
-        println!("cli:    {VERSION}\ndaemon: {version}");
-        if version != VERSION {
-            eprintln!("warning: the CLI and the daemon differ; restart the daemon after upgrading");
-        }
+        println!("{version}");
     }
     Ok(0)
 }
@@ -439,7 +439,6 @@ async fn follow_log(run: &str, json: bool) -> Result<i32, ClientError> {
                     EXIT_FAILED
                 });
             }
-            Event::ShuttingDown => {}
             _ => {}
         }
     }
@@ -502,8 +501,7 @@ fn status_word(s: RunStatus) -> &'static str {
 }
 
 fn ago(t: u64) -> String {
-    let d = now().saturating_sub(t);
-    humantime::format_duration(Duration::from_secs(d - d % 60)).to_string()
+    fmt_secs(now().saturating_sub(t))
 }
 
 fn run_line(r: &RunInfo) -> String {
@@ -548,21 +546,6 @@ fn describe(ev: &Event) -> String {
     }
 }
 
-fn bytes(n: u64) -> String {
-    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < units.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", units[i])
-    }
-}
-
 fn mount_line(m: &MountInfo) -> String {
     let what = match &m.archive {
         Some(a) => format!("{}::{a}", m.repo),
@@ -575,7 +558,7 @@ fn mount_line(m: &MountInfo) -> String {
         m.host,
         m.client_path.as_deref().unwrap_or("-"),
         if m.mounted { "mounted" } else { "mounting" },
-        humantime::format_duration(Duration::from_secs(left - left % 60)),
+        fmt_secs(left),
         m.run
     )
 }
@@ -698,8 +681,8 @@ fn print_human(resp: &Response) {
                         format!(
                             "{:>8} files {:>12} original {:>12} deduplicated",
                             s.nfiles,
-                            bytes(s.original_size),
-                            bytes(s.deduplicated_size)
+                            fmt_bytes(s.original_size),
+                            fmt_bytes(s.deduplicated_size)
                         )
                     })
                     .unwrap_or_default();

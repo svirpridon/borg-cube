@@ -5,15 +5,11 @@
 
 use serde::Deserialize;
 
-use super::{BorgBackend, CreateSpec, LOCK_WAIT_SECS, LogLine, MountSpec, parse_log_json};
+use super::{BorgBackend, CreateSpec, LogLine, MountSpec, lock_wait, parse_log_json};
 use crate::config::Retention;
 use crate::ipc::{ArchiveInfo, ArchiveSizes, ArchiveStats, RunStatus};
 
 pub struct V2;
-
-fn lock_wait() -> Vec<String> {
-    argv!["--lock-wait", LOCK_WAIT_SECS]
-}
 
 #[derive(Deserialize)]
 struct JsonArchive {
@@ -104,10 +100,6 @@ impl BorgBackend for V2 {
         ]
     }
 
-    fn serve_env(&self, _append_only: bool) -> Vec<(&'static str, &'static str)> {
-        Vec::new()
-    }
-
     fn client_repo_url(&self, repo_path: &str) -> String {
         format!("ssh://borg-cube{}", url_path(repo_path))
     }
@@ -119,19 +111,6 @@ impl BorgBackend for V2 {
     fn rsh_includes_port(&self) -> bool {
         // borg 2 uses a custom BORG_RSH verbatim, without adding -p.
         true
-    }
-
-    fn non_interactive_env(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "no"),
-            ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "no"),
-            ("BORG_CHECK_I_KNOW_WHAT_I_AM_DOING", "NO"),
-            ("BORG_DELETE_I_KNOW_WHAT_I_AM_DOING", "NO"),
-        ]
-    }
-
-    fn passphrase_env(&self) -> &'static str {
-        "BORG_PASSPHRASE"
     }
 
     fn create_args(&self, spec: &CreateSpec) -> Vec<String> {
@@ -197,18 +176,6 @@ impl BorgBackend for V2 {
         a
     }
 
-    fn compact_args(&self) -> Vec<String> {
-        let mut a = argv!["compact", "--log-json"];
-        a.extend(lock_wait());
-        a
-    }
-
-    fn check_args(&self) -> Vec<String> {
-        let mut a = argv!["check", "--log-json"];
-        a.extend(lock_wait());
-        a
-    }
-
     fn list_args(&self) -> Vec<String> {
         let mut a = argv!["repo-list", "--json", "--log-json"];
         a.extend(lock_wait());
@@ -220,10 +187,6 @@ impl BorgBackend for V2 {
         a.extend(lock_wait());
         a.extend(argv!["--match-archives", "sh:*"]);
         a
-    }
-
-    fn break_lock_args(&self) -> Vec<String> {
-        argv!["break-lock"]
     }
 
     fn migrate_args(&self, other_repo: &str, create: bool) -> Option<Vec<String>> {

@@ -1,16 +1,15 @@
 //! Server-rendered pages (minijinja templates embedded in the binary).
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use minijinja::{Environment, Value, context};
 use serde::Deserialize;
 
-use super::{asset, html, logged_in, text};
-use crate::daemon::{Daemon, fmt_time, now};
+use super::logged_in;
+use crate::daemon::{Daemon, fmt_bytes, fmt_secs, fmt_time, now};
 use crate::ipc::{Request, Response as Reply};
 
 const TEMPLATES: &[(&str, &str)] = &[
@@ -33,33 +32,11 @@ fn env() -> &'static Environment<'static> {
             e.add_template(name, src).expect("template parses");
         }
         e.add_filter("time", |t: u64| fmt_time(t));
-        e.add_filter("ago", |t: u64| ago(now().saturating_sub(t)));
-        e.add_filter("until", |t: u64| ago(t.saturating_sub(now())));
-        e.add_filter("bytes", bytes);
+        e.add_filter("ago", |t: u64| fmt_secs(now().saturating_sub(t)));
+        e.add_filter("until", |t: u64| fmt_secs(t.saturating_sub(now())));
+        e.add_filter("bytes", fmt_bytes);
         e
     })
-}
-
-fn ago(secs: u64) -> String {
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    humantime::format_duration(Duration::from_secs(secs - secs % 60)).to_string()
-}
-
-fn bytes(n: u64) -> String {
-    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < units.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", units[i])
-    }
 }
 
 fn v<T: serde::Serialize>(x: &T) -> Value {
@@ -68,11 +45,12 @@ fn v<T: serde::Serialize>(x: &T) -> Value {
 
 fn render(name: &str, ctx: Value) -> Response {
     match env().get_template(name).and_then(|t| t.render(ctx)) {
-        Ok(s) => html(s),
-        Err(e) => text(
+        Ok(s) => Html(s).into_response(),
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("template {name}: {e}"),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -97,7 +75,7 @@ pub async fn runs(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Respo
             "runs.html",
             context! { nav => true, msg => f.msg, err => f.err, runs => v(&runs), back => "/runs" },
         ),
-        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -108,8 +86,8 @@ pub async fn run(
 ) -> Response {
     let info = match d.db.run(&id) {
         Ok(Some(r)) => r,
-        Ok(None) => return text(StatusCode::NOT_FOUND, format!("no run {id}")),
-        Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(None) => return (StatusCode::NOT_FOUND, format!("no run {id}")).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let lines = match d.handle(Request::Log { run: id.clone() }).await {
         Ok(Reply::Log { lines }) => lines,
@@ -129,20 +107,13 @@ pub async fn repo(
     Path(repo): Path<String>,
     Query(f): Query<Flash>,
 ) -> Response {
-    let archives = match d.handle(Request::Archives { repo: repo.clone() }).await {
+    let mut archives = match d.handle(Request::Archives { repo: repo.clone() }).await {
         Ok(Reply::Archives(a)) => a,
         Ok(_) => Vec::new(),
-        Err(e) => return text(StatusCode::NOT_FOUND, e),
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
     };
-    let cfg = d.config();
-    let hosts: Vec<String> = cfg
-        .hosts
-        .values()
-        .filter(|h| h.repos.contains(&repo))
-        .map(|h| h.name.clone())
-        .collect();
+    let hosts = d.config().hosts_using(&repo);
     let status = d.status().repos.into_iter().find(|r| r.name == repo);
-    let mut archives = archives;
     archives.reverse(); // newest first
     render(
         "repo.html",
@@ -171,18 +142,21 @@ pub async fn login(State(d): State<Arc<Daemon>>, headers: HeaderMap) -> Response
 pub async fn setup(State(d): State<Arc<Daemon>>) -> Response {
     // While a passkey is configured, /setup doesn't exist.
     if !d.config().web.passkeys.is_empty() {
-        return text(StatusCode::NOT_FOUND, "not found");
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     render("setup.html", context! { nav => false })
 }
 
 pub async fn app_js() -> Response {
-    asset(
-        "text/javascript; charset=utf-8",
-        include_str!("static/app.js"),
+    let js = include_str!("static/app.js");
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        js,
     )
+        .into_response()
 }
 
 pub async fn style_css() -> Response {
-    asset("text/css; charset=utf-8", include_str!("static/style.css"))
+    let css = include_str!("static/style.css");
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], css).into_response()
 }

@@ -2,6 +2,7 @@
 //! the archive index, passkey counters and web sessions. A cache of what
 //! the repos say, plus borg-cube's own history; the repos are the truth.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -197,7 +198,7 @@ impl Db {
 
     // ------------------------------------------------------------ targets
 
-    pub fn target_states(&self) -> R<Vec<((String, String), TargetState)>> {
+    pub fn target_states(&self) -> R<HashMap<(String, String), TargetState>> {
         let c = self.c();
         let mut st = c
             .prepare("SELECT host, repo, last_attempt, last_success, last_error FROM target_state")
@@ -528,10 +529,10 @@ mod tests {
         db.record_attempt("h", "r", 10, true, None).unwrap();
         db.record_attempt("h", "r", 20, false, Some("boom"))
             .unwrap();
-        let s = db.target_states().unwrap();
-        assert_eq!(s[0].1.last_success, Some(10));
-        assert_eq!(s[0].1.last_attempt, Some(20));
-        assert_eq!(s[0].1.last_error.as_deref(), Some("boom"));
+        let s = &db.target_states().unwrap()[&("h".into(), "r".into())];
+        assert_eq!(s.last_success, Some(10));
+        assert_eq!(s.last_attempt, Some(20));
+        assert_eq!(s.last_error.as_deref(), Some("boom"));
     }
 
     #[test]

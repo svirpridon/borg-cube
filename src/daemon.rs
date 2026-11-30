@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,18 +17,25 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::config::{self, Config, RepoLocation};
-use crate::db::{Db, TargetState};
+use crate::db::Db;
 use crate::hostkeys;
 use crate::ipc::{
     Event, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunStatus, Status,
     TargetStatus,
 };
-use crate::job::{Finished, Stop};
-use crate::locks::Locks;
+use crate::job::{Finished, Reason, Stop};
+use crate::locks::{Locks, RepoGuard};
 use crate::maint::{self, Op};
 use crate::{control, mount, paths, runner, sched, secrets, web};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The git commit the binary was built from (`BORG_CUBE_GIT_SHA` at build
+/// time; the image build sets it), else "dev". The CLI and the daemon must
+/// match: see `control`.
+pub const BUILD: &str = match option_env!("BORG_CUBE_GIT_SHA") {
+    Some(s) if !s.is_empty() => s,
+    _ => "dev",
+};
 
 /// How long a graceful shutdown may take before the daemon exits anyway.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(45);
@@ -46,15 +53,39 @@ pub fn fmt_time(secs: u64) -> String {
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(secs)).to_string()
 }
 
+/// A duration for people: seconds under a minute, else whole minutes up.
+pub fn fmt_secs(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    humantime::format_duration(Duration::from_secs(secs - secs % 60)).to_string()
+}
+
+/// A size for people, in decimal units.
+pub fn fmt_bytes(n: u64) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < units.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", units[i])
+    }
+}
+
 struct RunLog {
-    file: Mutex<File>,
-    lines: AtomicU64,
+    file: File,
+    lines: u64,
 }
 
 /// A run that hasn't finished yet.
 struct Live {
     info: RunInfo,
-    log: Arc<RunLog>,
+    log: Arc<Mutex<RunLog>>,
     cancel: Arc<watch::Sender<bool>>,
 }
 
@@ -85,11 +116,10 @@ pub struct Daemon {
     events: broadcast::Sender<Event>,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<JoinSet<()>>,
-    sched_tick: AtomicU64,
-    sched_wake: Notify,
-    /// Stalls the scheduler, for the health check's integration test.
-    pub sched_paused: AtomicBool,
-    pub web_bound: AtomicBool,
+    /// When the scheduler last ticked (the health check watches it).
+    pub sched_tick: AtomicU64,
+    /// Wakes the scheduler early (after a config reload).
+    pub sched_wake: Notify,
     pub web: web::WebState,
 }
 
@@ -111,8 +141,6 @@ impl Daemon {
             tasks: Mutex::new(JoinSet::new()),
             sched_tick: AtomicU64::new(now()),
             sched_wake: Notify::new(),
-            sched_paused: AtomicBool::new(false),
-            web_bound: AtomicBool::new(false),
         })
     }
 
@@ -138,11 +166,6 @@ impl Daemon {
         *self.shutdown.borrow()
     }
 
-    /// A `Stop` that only fires on shutdown.
-    pub fn stop_for_shutdown(&self) -> Stop {
-        Stop::new(watch::channel(false).1, self.shutdown_signal())
-    }
-
     pub fn emit(&self, e: Event) {
         let _ = self.events.send(e);
     }
@@ -152,18 +175,12 @@ impl Daemon {
         self.tasks.lock().expect("lock").spawn(f);
     }
 
-    pub fn target_states(&self) -> HashMap<(String, String), TargetState> {
-        self.db
-            .target_states()
-            .map(|v| v.into_iter().collect())
-            .unwrap_or_default()
-    }
-
     pub fn status(&self) -> Status {
         let cfg = self.config();
         let now = now();
-        let targets = self.target_states();
+        let targets = self.db.target_states().unwrap_or_default();
         let st = self.state.lock().expect("lock");
+        let config_error = st.config_error.clone();
         let running: Vec<RunInfo> = st.live.values().map(|l| l.info.clone()).collect();
         let hosts = cfg
             .hosts
@@ -226,11 +243,10 @@ impl Daemon {
                 }
             })
             .collect();
-        let st = self.state.lock().expect("lock");
         Status {
             version: VERSION.into(),
             shutting_down: self.is_shutting_down(),
-            config_error: st.config_error.clone(),
+            config_error,
             hosts,
             repos,
             running,
@@ -271,10 +287,7 @@ impl Daemon {
             id,
             Live {
                 info: run.clone(),
-                log: Arc::new(RunLog {
-                    file: Mutex::new(file),
-                    lines: AtomicU64::new(0),
-                }),
+                log: Arc::new(Mutex::new(RunLog { file, lines: 0 })),
                 cancel,
             },
         );
@@ -298,9 +311,10 @@ impl Daemon {
             .map(|l| l.log.clone());
         let Some(log) = log else { return };
         let n = {
-            let mut f = log.file.lock().expect("lock");
-            let _ = writeln!(f, "{} {text}", fmt_time(now()));
-            log.lines.fetch_add(1, Ordering::SeqCst) + 1
+            let mut log = log.lock().expect("lock");
+            let _ = writeln!(log.file, "{} {text}", fmt_time(now()));
+            log.lines += 1;
+            log.lines
         };
         self.emit(Event::LogLine {
             run: run.into(),
@@ -359,6 +373,23 @@ impl Daemon {
         self.emit(Event::RunFinished(info));
     }
 
+    /// Take the repo for a job, saying in the run's log if it has to wait.
+    pub async fn lock_repo(
+        &self,
+        repo: &str,
+        what: &str,
+        run: &str,
+        stop: &mut Stop,
+    ) -> Result<RepoGuard, Reason> {
+        match self.locks.try_acquire(repo, what) {
+            Ok(g) => Ok(g),
+            Err(holder) => {
+                self.log(run, format!("waiting for repo {repo} (busy: {holder})"));
+                stop.or_stop(self.locks.acquire(repo, what)).await
+            }
+        }
+    }
+
     pub fn has_live_job(&self, kind: &str, repo: &str) -> bool {
         self.state
             .lock()
@@ -389,24 +420,10 @@ impl Daemon {
 
     // ------------------------------------------------------------ scheduler
 
-    pub fn sched_ticked(&self) {
-        if !self.sched_paused.load(Ordering::SeqCst) {
-            self.sched_tick.store(now(), Ordering::SeqCst);
-        }
-    }
-
-    pub async fn sched_wakeup(&self) {
-        self.sched_wake.notified().await
-    }
-
-    pub fn wake_scheduler(&self) {
-        self.sched_wake.notify_one();
-    }
-
     /// The scheduler wants to probe `host`: true if it may (not probing,
     /// no session, probe interval passed).
     pub fn claim_probe(&self, host: &str, now: u64) -> bool {
-        if self.is_shutting_down() || self.sched_paused.load(Ordering::SeqCst) {
+        if self.is_shutting_down() {
             return false;
         }
         let mut st = self.state.lock().expect("lock");
@@ -452,9 +469,6 @@ impl Daemon {
         if let Err(e) = self.db.ping() {
             problems.push(format!("database not writable: {e}"));
         }
-        if !self.web_bound.load(Ordering::SeqCst) {
-            problems.push("the web listener isn't bound".into());
-        }
         if problems.is_empty() {
             Ok(())
         } else {
@@ -467,7 +481,7 @@ impl Daemon {
     pub async fn handle(self: &Arc<Self>, req: Request) -> Reply {
         match req {
             Request::Version => Ok(Response::Version {
-                version: VERSION.into(),
+                version: format!("{VERSION} ({BUILD})"),
             }),
             Request::Status => Ok(Response::Status(self.status())),
             Request::Health => self.health().map(|_| Response::Handled),
@@ -510,7 +524,7 @@ impl Daemon {
             }
             Request::Init { repo } => self.repo_op(&repo, Op::Init),
             Request::Prune { repo } => {
-                let hosts = self.hosts_using(&repo);
+                let hosts = self.config().hosts_using(&repo);
                 self.repo_op(&repo, Op::Prune { hosts })
             }
             Request::Compact { repo } => self.repo_op(&repo, Op::Compact),
@@ -630,15 +644,6 @@ impl Daemon {
             .ok_or_else(|| format!("{host} has no repos"))
     }
 
-    fn hosts_using(&self, repo: &str) -> Vec<String> {
-        self.config()
-            .hosts
-            .values()
-            .filter(|h| h.repos.iter().any(|r| r == repo))
-            .map(|h| h.name.clone())
-            .collect()
-    }
-
     fn repo_op(self: &Arc<Self>, repo: &str, op: Op) -> Reply {
         self.start_repo_op(repo, op)
             .map(|run| Response::Started { runs: vec![run] })
@@ -726,19 +731,9 @@ impl Daemon {
         self.clone().spawn_task(async move {
             let stop = Stop::new(rx, d.shutdown_signal());
             let succeeded = runner::session(d.clone(), cfg, h, pairs, stop).await;
-            {
-                let mut st = d.state.lock().expect("lock");
-                st.sessions.remove(&host_name);
-                // a failed target is retried after probe_every, not at once
-                let every = d
-                    .config()
-                    .hosts
-                    .get(&host_name)
-                    .map(|h| h.probe_every.as_secs())
-                    .unwrap_or(900);
-                let hs = st.hosts.entry(host_name.clone()).or_default();
-                hs.next_probe = now() + every;
-            }
+            d.state.lock().expect("lock").sessions.remove(&host_name);
+            // a failed target is retried after probe_every, not at once
+            d.probe_done(&host_name, None);
             // Maintenance after the client is released (PLAN.md "Several
             // repos per host"): prune + compact each repo that got a backup.
             for repo in succeeded {
@@ -779,14 +774,7 @@ impl Daemon {
             {
                 continue;
             }
-            let queued = self
-                .state
-                .lock()
-                .expect("lock")
-                .live
-                .values()
-                .any(|l| l.info.repo == *name && l.info.kind == "init");
-            if queued {
+            if self.has_live_job("init", name) {
                 continue;
             }
             match self.start_repo_op(name, maint::Op::AutoInit) {
@@ -818,7 +806,7 @@ impl Daemon {
                 info!("config reloaded");
                 self.emit(Event::ConfigReloaded);
                 self.auto_init();
-                self.wake_scheduler();
+                self.sched_wake.notify_one();
                 Ok(())
             }
             Err(e) => {
@@ -860,7 +848,7 @@ impl Daemon {
             .cloned()
             .collect();
         for run in left {
-            self.finish(&run, Finished::stopped(crate::job::Reason::Shutdown));
+            self.finish(&run, Finished::stopped(Reason::Shutdown));
         }
         self.db.checkpoint();
     }
@@ -958,6 +946,7 @@ pub async fn run() -> i32 {
     let watcher = tokio::spawn(watch_config(d.clone()));
     info!(
         version = VERSION,
+        build = BUILD,
         socket = %paths::control_socket().display(),
         hosts = d.config().hosts.len(),
         repos = d.config().repos.len(),
@@ -965,12 +954,10 @@ pub async fn run() -> i32 {
     );
     d.web.announce_setup(&d.config());
 
-    let (Ok(mut term), Ok(mut int), Ok(mut hup), Ok(mut usr1), Ok(mut usr2)) = (
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
         signal(SignalKind::hangup()),
-        signal(SignalKind::user_defined1()),
-        signal(SignalKind::user_defined2()),
     ) else {
         error!("cannot install signal handlers");
         return 1;
@@ -980,14 +967,6 @@ pub async fn run() -> i32 {
             _ = term.recv() => { info!("SIGTERM"); break }
             _ = int.recv() => { info!("SIGINT"); break }
             _ = hup.recv() => { info!("SIGHUP: reloading config"); let _ = d.reload(); }
-            // Test hooks for the health check: SIGUSR1 stalls the
-            // scheduler, SIGUSR2 resumes it.
-            _ = usr1.recv() => {
-                warn!("SIGUSR1: scheduler paused (health check test hook)");
-                d.sched_paused.store(true, Ordering::SeqCst);
-                d.sched_tick.store(0, Ordering::SeqCst);
-            }
-            _ = usr2.recv() => { warn!("SIGUSR2: scheduler resumed"); d.sched_paused.store(false, Ordering::SeqCst); d.sched_ticked(); }
         }
     }
 
@@ -999,4 +978,19 @@ pub async fn run() -> i32 {
     let _ = std::fs::remove_file(paths::control_socket());
     info!("shutdown complete");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_fails_when_the_scheduler_stalls() {
+        let cfg = config::parse("[web]\norigin = \"https://b.example.com\"\n").unwrap();
+        let d = Daemon::new(cfg, Db::memory());
+        assert!(d.health().is_ok());
+        d.sched_tick
+            .store(now() - HEALTH_STALL - 5, Ordering::SeqCst);
+        assert!(d.health().unwrap_err().contains("scheduler hasn't run"));
+    }
 }

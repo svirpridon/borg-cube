@@ -3,6 +3,8 @@
 //! the whole ssh config: no ~/.ssh/config, no agent, host keys only from
 //! the generated known_hosts.
 
+use crate::config::{Host, Remote, Repo};
+use crate::hostkeys;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -22,6 +24,26 @@ pub struct Target {
 }
 
 impl Target {
+    /// A client, under its host's known_hosts alias.
+    pub fn host(h: &Host) -> Target {
+        Target {
+            user: h.ssh.user.clone(),
+            host: h.ssh.host.clone(),
+            port: h.ssh.port,
+            alias: hostkeys::host_alias(&h.name),
+        }
+    }
+
+    /// A remote repo's host, under the repo's known_hosts alias.
+    pub fn repo(repo: &Repo, r: &Remote) -> Target {
+        Target {
+            user: r.user.clone(),
+            host: r.host.clone(),
+            port: r.port,
+            alias: hostkeys::repo_alias(&repo.name),
+        }
+    }
+
     pub fn destination(&self) -> String {
         format!("{}@{}", self.user, self.host)
     }

@@ -2,13 +2,9 @@
 
 use serde::Deserialize;
 
-use super::{BorgBackend, CreateSpec, LOCK_WAIT_SECS, LogLine, MountSpec, host_archive_glob};
+use super::{BorgBackend, CreateSpec, LogLine, MountSpec, host_archive_glob, lock_wait};
 use crate::config::Retention;
 use crate::ipc::{ArchiveInfo, ArchiveSizes, ArchiveStats, RunStatus};
-
-fn lock_wait() -> Vec<String> {
-    argv!["--lock-wait", LOCK_WAIT_SECS]
-}
 
 #[derive(Deserialize)]
 struct JsonArchive {
@@ -86,10 +82,6 @@ impl BorgBackend for V1 {
         a
     }
 
-    fn serve_env(&self, _append_only: bool) -> Vec<(&'static str, &'static str)> {
-        Vec::new()
-    }
-
     fn client_repo_url(&self, repo_path: &str) -> String {
         if repo_path.starts_with('/') {
             format!("ssh://borg-cube{repo_path}")
@@ -97,19 +89,6 @@ impl BorgBackend for V1 {
             // borg 1: "/./" means relative to the login's home.
             format!("ssh://borg-cube/./{repo_path}")
         }
-    }
-
-    fn non_interactive_env(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "no"),
-            ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "no"),
-            ("BORG_CHECK_I_KNOW_WHAT_I_AM_DOING", "NO"),
-            ("BORG_DELETE_I_KNOW_WHAT_I_AM_DOING", "NO"),
-        ]
-    }
-
-    fn passphrase_env(&self) -> &'static str {
-        "BORG_PASSPHRASE"
     }
 
     fn create_args(&self, spec: &CreateSpec) -> Vec<String> {
@@ -180,18 +159,6 @@ impl BorgBackend for V1 {
         a
     }
 
-    fn compact_args(&self) -> Vec<String> {
-        let mut a = argv!["compact", "--log-json"];
-        a.extend(lock_wait());
-        a
-    }
-
-    fn check_args(&self) -> Vec<String> {
-        let mut a = argv!["check", "--log-json"];
-        a.extend(lock_wait());
-        a
-    }
-
     fn list_args(&self) -> Vec<String> {
         let mut a = argv!["list", "--json", "--log-json"];
         a.extend(lock_wait());
@@ -203,10 +170,6 @@ impl BorgBackend for V1 {
         a.extend(lock_wait());
         a.extend(argv!["--glob-archives", "*"]);
         a
-    }
-
-    fn break_lock_args(&self) -> Vec<String> {
-        argv!["break-lock"]
     }
 
     fn parse_list(&self, stdout: &str) -> Result<Vec<ArchiveInfo>, String> {

@@ -679,8 +679,7 @@ running.
 
 ### Protocol
 
-- Unix socket at `$BORG_CUBE_SOCKET`, default
-  `/run/borg-cube/control.sock`, mode `0600`. When the socket is missing,
+- Unix socket at `/run/borg-cube/control.sock`, mode `0600`. When the socket is missing,
   the CLI says so plainly ("borg-cube daemon is not running at …") and
   exits 3.
 - One line of JSON in, one line of JSON out, wrapped as `{"Ok": …}` or
@@ -691,9 +690,11 @@ running.
   finished, mount started or ended, repo frozen, config reloaded or
   rejected). A client never needs to poll. `log -f` and the web UI's
   server-sent events are both built on it.
-- The request, reply and event types live in one module (`src/ipc.rs`) and
-  are the only contract between the CLI, the web UI and the daemon. They
-  could become a separate `borg-cube-ipc` crate later, like `niri-ipc`.
+- The request, reply and event types live in one module (`src/ipc.rs`).
+  **No compatibility rules:** the CLI only runs in the daemon's own
+  container (`podman exec`), so it is the same binary. Each request carries
+  the CLI's build (the git commit, set by the image build; "dev" otherwise)
+  and the daemon refuses another build with an error that says so.
 - No auth on the socket: whoever can `podman exec` into the container
   already controls it.
 - **Everything goes through the daemon.** There is no "do it directly"
@@ -843,8 +844,8 @@ and in a Quadlet `.container` unit `PodmanArgs=--stop-timeout=60` plus
 `HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 CMD ["borg-cube", "msg", "health"]`
 - `msg health` asks the daemon over the control socket (no curl in the
   image, and it works in setup mode). Healthy means the daemon answers,
-  the scheduler loop has ticked in the last 2 minutes, SQLite accepts a
-  write, and the web listener is bound.
+  the scheduler loop has ticked in the last 2 minutes, and SQLite accepts
+  a write. (A web listener that can't bind stops the daemon at startup.)
 - It checks liveness only. An unreachable host, a failed backup or a frozen
   repo don't make the container unhealthy, because restarting it wouldn't
   fix them; they show in `status` and the UI.
@@ -991,8 +992,8 @@ stale lock cleared, next backup works). Notes from building them:
   their way.
 - Live reload (planned for M6) came early, since it was a few lines: the
   daemon checks the file's mtime every 2 s.
-- The health check's test hook: SIGUSR1 stalls the scheduler, SIGUSR2
-  resumes it.
+- The scheduler-stall half of the health check is a unit test; the daemon
+  has no test-only signal hooks.
 - Status shows per target: due, next fire, last attempt and error; per
   host: unreachable and next probe; per repo: location, archive count,
   frozen, busy (what holds the lock), last check.
@@ -1042,8 +1043,7 @@ Notes from building it:
   script), `X-Frame-Options: DENY`, `no-store`.
 - `msg setup-url` issues a fresh token if the old one expired (only in
   setup mode; whoever can run it controls the container anyway).
-- The web UI listens on `0.0.0.0:8484`; `BORG_CUBE_WEB_ADDR` overrides it
-  for local development only.
+- The web UI listens on `0.0.0.0:8484`.
 - Live pages re-render `<main>` on any daemon event (debounced); a run
   page appends its log lines from the SSE stream.
 
@@ -1163,8 +1163,7 @@ borg 2 archive by id. Notes:
   - The integration suite drives everything through `borg-cube msg --json`.
   - Live reload: saving a valid change applies it without touching running
     jobs; saving an invalid one keeps the old config and reports the error.
-  - IPC compatibility: replies with unknown fields and variants parse
-    (fixture), so an older CLI keeps working against a newer daemon.
+  - IPC: a request from another build is refused with a clear error.
   - Append-only (borg 1), local and remote: a client-initiated `borg delete`
     through the tunnel doesn't remove the archive, the tamper check freezes
     the repo, and a later prune refuses to run.
@@ -1282,5 +1281,8 @@ Made:
     setting and the python3 / `nc -U` fallbacks are gone (one tested path;
     `nc -U` differs between nc implementations). The server needs no
     relay: the daemon is the listener.
+40. No IPC compatibility rules: the CLI and the daemon are the same binary
+    in one container. Requests carry the build (git commit) and the daemon
+    refuses a mismatch.
 
 Still open: none.
