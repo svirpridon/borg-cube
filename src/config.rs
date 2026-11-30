@@ -66,6 +66,7 @@ struct RawRepo {
     compression: Option<String>,
     retention: Option<Retention>,
     check_schedule: Option<String>,
+    migrate_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +152,9 @@ pub struct Repo {
     pub compression: String,
     pub retention: Retention,
     pub check_schedule: String,
+    /// A borg 2 repo that takes a borg 1 repo's archives (`msg migrate`):
+    /// it's created from that repo's key material, never as a fresh repo.
+    pub migrate_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,8 +451,31 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                 compression,
                 retention,
                 check_schedule,
+                migrate_from: r.migrate_from,
             },
         );
+    }
+    for (name, r) in &repos {
+        let Some(from) = &r.migrate_from else {
+            continue;
+        };
+        let key = format!("repos.{name}.migrate_from");
+        if r.borg_version != 2 {
+            err.add(&key, "only a borg 2 repo can be migrated into");
+        }
+        match repos.get(from) {
+            None => err.add(&key, format!("{from:?} is not a repo in the config")),
+            Some(f) if f.borg_version != 1 => {
+                err.add(&key, format!("{from} must be a borg 1 repo"))
+            }
+            Some(f) => {
+                if matches!(f.location, RepoLocation::Remote(_))
+                    && matches!(r.location, RepoLocation::Remote(_))
+                {
+                    err.add(&key, "at most one of the two repos can be remote");
+                }
+            }
+        }
     }
 
     let mut hosts = BTreeMap::new();
@@ -902,6 +929,39 @@ sources = ["/home"]
         .unwrap_err()
         .to_string();
         assert!(e.contains("mixes borg 1 and borg 2"), "{e}");
+    }
+
+    #[test]
+    fn migrate_from() {
+        let base = r#"
+[web]
+origin = "https://b.example.com"
+[repos.old]
+[repos.new]
+borg_version = 2
+migrate_from = "old"
+"#;
+        let c = parse(base).unwrap();
+        assert_eq!(c.repos["new"].migrate_from.as_deref(), Some("old"));
+        assert_eq!(c.repos["old"].migrate_from, None);
+
+        let e = parse(&base.replace("migrate_from = \"old\"", "migrate_from = \"nope\""))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("repos.new.migrate_from: \"nope\" is not a repo"),
+            "{e}"
+        );
+
+        let e = parse(&base.replace("[repos.old]", "[repos.old]\nborg_version = 2"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("old must be a borg 1 repo"), "{e}");
+
+        let e = parse(&base.replace("borg_version = 2\n", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only a borg 2 repo can be migrated into"), "{e}");
     }
 
     #[test]

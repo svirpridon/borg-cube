@@ -30,6 +30,20 @@ CREATE TABLE archives(
 CREATE TABLE passkey_counters(credential_id TEXT PRIMARY KEY, sign_count INTEGER NOT NULL);
 CREATE TABLE web_sessions(id_hash TEXT PRIMARY KEY, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
 "#,
+    // 2: when borg-cube first saw the repo exist. A known repo that goes
+    // missing is an error, never silently created again. Existing installs:
+    // a repo with indexed archives, a check or a successful run exists.
+    r#"
+ALTER TABLE repo_state ADD COLUMN exists_since INTEGER;
+INSERT OR IGNORE INTO repo_state(repo, first_seen)
+  SELECT DISTINCT repo, CAST(strftime('%s', 'now') AS INTEGER) FROM archives
+  UNION SELECT DISTINCT repo, CAST(strftime('%s', 'now') AS INTEGER) FROM runs
+    WHERE repo != '' AND status IN ('Succeeded', 'SucceededWithWarnings');
+UPDATE repo_state SET exists_since = first_seen
+  WHERE last_check IS NOT NULL
+     OR repo IN (SELECT repo FROM archives)
+     OR repo IN (SELECT repo FROM runs WHERE status IN ('Succeeded', 'SucceededWithWarnings'));
+"#,
 ];
 
 pub struct Db {
@@ -49,6 +63,8 @@ pub struct RepoState {
     pub frozen: Option<Frozen>,
     pub last_check: Option<u64>,
     pub last_check_ok: Option<bool>,
+    /// When borg-cube first saw the repo exist (None: never yet).
+    pub exists_since: Option<u64>,
 }
 
 type R<T> = Result<T, String>;
@@ -231,7 +247,7 @@ impl Db {
         )
         .map_err(e)?;
         c.query_row(
-            "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok
+            "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok, exists_since
              FROM repo_state WHERE repo = ?1",
             [repo],
             |r| {
@@ -245,10 +261,23 @@ impl Db {
                     }),
                     last_check: r.get(3)?,
                     last_check_ok: r.get(4)?,
+                    exists_since: r.get(5)?,
                 })
             },
         )
         .map_err(e)
+    }
+
+    /// Record that the repo exists (the first time only).
+    pub fn mark_exists(&self, repo: &str, at: u64) -> R<()> {
+        self.repo_state(repo, at)?;
+        self.c()
+            .execute(
+                "UPDATE repo_state SET exists_since = ?2 WHERE repo = ?1 AND exists_since IS NULL",
+                params![repo, at],
+            )
+            .map(|_| ())
+            .map_err(e)
     }
 
     pub fn freeze(&self, repo: &str, at: u64, reason: &str) -> R<()> {
@@ -503,6 +532,35 @@ mod tests {
         assert_eq!(s[0].1.last_success, Some(10));
         assert_eq!(s[0].1.last_attempt, Some(20));
         assert_eq!(s[0].1.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn exists_since_is_set_once() {
+        let db = Db::memory();
+        assert_eq!(db.repo_state("r", 5).unwrap().exists_since, None);
+        db.mark_exists("r", 7).unwrap();
+        db.mark_exists("r", 9).unwrap();
+        assert_eq!(db.repo_state("r", 9).unwrap().exists_since, Some(7));
+    }
+
+    #[test]
+    fn upgrade_marks_repos_already_in_use() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{}; PRAGMA user_version = 1;", MIGRATIONS[0]))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo_state(repo, first_seen) VALUES ('unused', 1), ('checked', 2);
+             UPDATE repo_state SET last_check = 3 WHERE repo = 'checked';
+             INSERT INTO archives(repo, borg_id, name) VALUES ('indexed', 'x', 'a');
+             INSERT INTO runs(id, host, repo, kind, started, status)
+               VALUES ('1', 'h', 'backed-up', 'create', 4, 'Succeeded'),
+                      ('2', 'h', 'failing', 'create', 4, 'Failed');",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let known = |r: &str| db.repo_state(r, 100).unwrap().exists_since.is_some();
+        assert!(known("checked") && known("indexed") && known("backed-up"));
+        assert!(!known("unused") && !known("failing"));
     }
 
     #[test]

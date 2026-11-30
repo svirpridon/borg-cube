@@ -71,8 +71,7 @@ for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
    ```
    Keep the fixed `--hostname` and the 60 s stop timeout: running backups
    get time to save a checkpoint when the host shuts down.
-5. **Create the repos**: `podman exec borg-cube borg-cube msg init laptop --wait`.
-6. **Log in to the web UI**: on first start the log shows
+5. **Log in to the web UI**: on first start the log shows
    `SETUP: open https://…/setup#<token>`. Open it, register a passkey,
    paste the `[[web.passkeys]]` snippet into the config and save; then log
    in. (`borg-cube msg setup-url` reprints the link.) The UI needs HTTPS or
@@ -151,11 +150,9 @@ only what it could read anyway. borg's cache lives in the login user's
    major version (rsync.net provides several, e.g. `borg14`; borg-cube
    runs `<borg_path> --version` there first and refuses a mismatch);
    `path` is relative to the account's home.
-4. `borg-cube msg init laptop-offsite --wait`.
 
 The server's key can prune, so whoever controls the server can destroy the
-offsite copy. **Turn on rsync.net's ZFS snapshots**: they are the defence
-against that.
+offsite copy.
 
 ## Using it
 
@@ -165,19 +162,30 @@ stable machine-readable output.
 
 ```sh
 borg-cube msg status                   # hosts, targets, repos, mounts, frozen repos
-borg-cube msg run laptop --wait        # back up now
+borg-cube msg run laptop --wait        # back up host laptop now
 borg-cube msg log <run> -f             # follow a run's log
-borg-cube msg archives laptop
-borg-cube msg mount laptop laptop      # whole repo; or add an archive name
-borg-cube msg unmount laptop laptop
-borg-cube msg restore laptop laptop <archive> /home/me/docs   # into ~/borg-cube-restore/…
-borg-cube msg check laptop --wait
+borg-cube msg archives laptop-offsite  # a repo's archives
+borg-cube msg mount laptop <archive>   # on host laptop; leave out the archive for all of them
+borg-cube msg unmount laptop
+borg-cube msg restore laptop <archive> /home/me/docs   # into ~/borg-cube-restore/…
+borg-cube msg check laptop-offsite --wait
 borg-cube msg event-stream             # everything as it happens
 ```
+
+Commands that act on a host (`mount`, `unmount`, `extend`, `restore`) use
+the host's first repo; `--repo laptop-offsite` picks another. Repo
+commands (`archives`, `check`, `prune`, …) take the repo's name.
 
 `borg-cube msg --help` lists them all. The daemon reloads the config when
 the file is saved (or on `msg reload` / SIGHUP); an invalid config is
 rejected and the previous one keeps running.
+
+**New repos are created for you**: when the daemon starts or the config is
+reloaded, each repo it hasn't seen before is created (an `init` run), or
+adopted if a repo is already there. A repo borg-cube has used before that
+goes missing (a disk that didn't mount, a changed path) is never created
+again on its own: its backups fail with an error until it's back.
+`msg init <repo>` makes a new, empty one on purpose.
 
 **A frozen repo** means an archive vanished without borg-cube pruning it —
 a client deleted it through its tunnel. Prune, compact and check stop for
@@ -188,6 +196,25 @@ back: see borg's documentation on append-only mode. Then
 **A stale lock** on a remote repo (after a crash) makes jobs fail with a
 lock timeout; `borg-cube msg break-lock <repo>` clears it. Local repos'
 stale locks are cleared at startup.
+
+## Moving a repo to borg 2
+
+Add the borg 2 repo with `migrate_from` naming the borg 1 one, **in the
+same save that adds it**, so it's created from the old repo's key material:
+
+```toml
+[repos.laptop2]
+borg_version = 2
+migrate_from = "laptop"
+```
+
+Then `borg-cube msg migrate laptop2` copies the archives over (`borg2
+transfer`; safe to run again, it copies only what's missing). Once you're
+happy, point the host's `repos` at `laptop2` (and its `borg_command` at
+the client's borg 2, if that isn't `borg`). The data is re-chunked (borg 2 has no BLAKE2 chunk ids), so the
+archive ids change; migrated archives keep their borg 1 names and aren't
+pruned by the host's retention, so remove them by hand when they're no
+longer wanted. At most one of the two repos can be remote.
 
 ## Development
 

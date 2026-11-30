@@ -54,16 +54,11 @@ json() { msg "$@" --json; }
 status() { json status; }
 count() { grep -o "$1" | wc -l; }
 
-step "scheduler: a never-backed-up host is due at once; repos don't exist yet"
-wait_for 30 sh -c "podman exec bc-server borg-cube msg runs --host laptop --json | grep -q '\"status\":\"Failed\"'"
-runs=$(json runs --host laptop)
-check "the first scheduled run failed with a hint to run msg init" \
-  grep -q 'create it with `borg-cube msg init laptop`' <<<"$runs"
-
-step "init"
-check "init laptop" sh -c 'podman exec bc-server borg-cube msg init laptop --wait >/dev/null'
-check "init laptop-offsite (remote, over the server's ssh)" sh -c 'podman exec bc-server borg-cube msg init laptop-offsite --wait >/dev/null'
-if msg init laptop --wait >/dev/null 2>&1; then bad "a second init succeeded"; else ok "a second init fails"; fi
+step "init: new repos are created on start"
+check "laptop and laptop-offsite (remote, over the server's ssh) are created" \
+  wait_for 60 sh -c "podman exec bc-server borg-cube msg runs --json | grep -o '\"repo\":\"[^\"]*\",\"kind\":\"init\"[^}]*\"status\":\"Succeeded' | grep -c . | grep -qx 2"
+check "msg init on an existing repo adopts it" \
+  sh -c "podman exec bc-server borg-cube msg init laptop --wait >/dev/null && podman exec bc-server borg-cube msg log \$(podman exec bc-server borg-cube msg runs --json | grep -o '\"id\":\"[^\"]*\",\"host\":\"\",\"repo\":\"laptop\",\"kind\":\"init\"' | head -1 | cut -d'\"' -f4) | grep -q 'already exists'"
 
 step "scheduler retries after probe_every and backs up both targets"
 check "both targets succeed without msg run" \

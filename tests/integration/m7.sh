@@ -60,7 +60,7 @@ check "idle" wait_idle 120
 archive_of() { json archives "$1" | grep -o '"name":"[^"]*' | head -1 | cut -d'"' -f4; }
 
 step "plain user: mount the repo; a create waits for it"
-out=$(json mount laptop laptop)
+out=$(json mount laptop)
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
 check "mount returns the client path ($path)" test "$path" = /home/me/borg-cube/laptop
 a=$(archive_of laptop)
@@ -72,7 +72,7 @@ check "borg's own repo lock while mounted: $(x bc-server sh -c 'test -e /srv/bor
 cid=$(json run laptop | run_ids)
 check "a create waits while the repo is mounted" \
   wait_for 20 sh -c "podman exec bc-server borg-cube msg log $cid | grep -q 'waiting for repo laptop (busy: mount'"
-check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop laptop >/dev/null'
+check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop >/dev/null'
 check "no mounts left" grep -q '"Mounts":\[\]' <<<"$(json mounts)"
 check "mount dir removed" sh -c "! podman exec bc-client test -e $path"
 check "the waiting create then succeeds" wait_for 60 sh -c "podman exec bc-server borg-cube msg runs --json | grep -q '\"id\":\"$cid\"[^}]*\"status\":\"Succeeded'"
@@ -81,7 +81,7 @@ clean_both_ends "after unmount"
 
 step "user + sudo: mount one archive, extend, unmount"
 a=$(archive_of sudobox)
-out=$(json mount sudobox sudobox "$a")
+out=$(json mount sudobox "$a")
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
 check "mounted at $path" test "$path" = /home/backup/borg-cube/sudobox
 check "the login user reads the root-owned mount (allow_other)" \
@@ -92,15 +92,15 @@ check "root on the client reads everything" \
   sh -c "test \"\$(podman exec bc-client cat $path/home/me/data/root-only)\" = secret"
 check "another local user can't reach the mount" sh -c "! podman exec -u other bc-client ls $path >/dev/null 2>&1"
 e1=$(json mounts | grep -o '"expires_at":[0-9]*' | cut -d: -f2)
-json extend sudobox sudobox --for 1h >/dev/null
+json extend sudobox --for 1h >/dev/null
 e2=$(json mounts | grep -o '"expires_at":[0-9]*' | cut -d: -f2)
 check "extend adds an hour ($e1 -> $e2)" test "$((e2 - e1))" = 3600
-check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount sudobox sudobox >/dev/null'
+check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount sudobox >/dev/null'
 check "idle" wait_idle 60
 clean_both_ends "after sudo unmount"
 
 step "root: mount_max reached"
-out=$(json mount rootbox rootbox --for 4s)
+out=$(json mount rootbox --for 4s)
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
 check "mounted at $path" test "$path" = /root/borg-cube/rootbox
 check "unmounted after 4s" wait_for 40 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
@@ -110,7 +110,7 @@ check "mount dir removed" sh -c "! podman exec bc-client test -e $path"
 clean_both_ends "after timeout"
 
 step "dropped link"
-out=$(json mount laptop laptop)
+out=$(json mount laptop)
 check "mounted" grep -q '"mounted":true' <<<"$out"
 x bc-server pkill -KILL -f 'ctl-laptop-mount-laptop( |$)'
 check "mount ends" wait_for 60 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
@@ -120,7 +120,7 @@ check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-c
 clean_both_ends "after a dropped link"
 
 step "daemon shutdown while mounted"
-out=$(json mount laptop laptop)
+out=$(json mount laptop)
 check "mounted" grep -q '"mounted":true' <<<"$out"
 podman stop -t 60 bc-server >/dev/null
 check "daemon exited 0" test "$(podman inspect bc-server --format '{{.State.ExitCode}}')" = 0

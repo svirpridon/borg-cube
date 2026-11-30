@@ -21,7 +21,12 @@ use crate::secrets;
 /// A repo job, as queued by the CLI, the UI, a session or the scheduler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
+    /// `msg init`: create the repo, or adopt it if it's already there.
     Init,
+    /// Queued by the daemon for a repo it has never seen exist: like
+    /// `Init`, but a repo that existed before and is missing now is an
+    /// error (a disk that didn't mount, a wrong path), not a new repo.
+    AutoInit,
     /// Prune these hosts' archives (all hosts that use the repo when run
     /// from the CLI), then compact.
     Prune {
@@ -41,7 +46,7 @@ pub enum Op {
 impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
-            Op::Init => "init",
+            Op::Init | Op::AutoInit => "init",
             Op::Prune { .. } => "prune",
             Op::Compact => "compact",
             Op::Check => "check",
@@ -265,7 +270,16 @@ pub async fn execute(
     d.mark_running(run);
     let b = backend.as_ref();
     match op {
-        Op::Init => init(d, repo, b, run, stop).await,
+        Op::Init | Op::AutoInit => {
+            let src = match &repo.migrate_from {
+                Some(from) => match cfg.repos.get(from) {
+                    Some(s) => Some(s),
+                    None => return Finished::failed(format!("no repo {from:?} in the config")),
+                },
+                None => None,
+            };
+            init(d, repo, src, b, op == Op::AutoInit, run, stop).await
+        }
         Op::Prune { hosts } => prune(d, repo, b, &hosts, run, stop).await,
         Op::Compact => compact(d, repo, b, run, stop).await,
         Op::Check => check(d, repo, b, run, stop).await,
@@ -302,15 +316,46 @@ pub async fn execute(
     }
 }
 
+/// Create the repo, or adopt it if it's there. With `src` (the repo's
+/// `migrate_from`), it's created from that borg 1 repo's key material so
+/// `msg migrate` can fill it.
 async fn init(
     d: &Arc<Daemon>,
     repo: &Repo,
+    src: Option<&Repo>,
     b: &dyn BorgBackend,
+    auto: bool,
     run: &str,
     stop: &mut Stop,
 ) -> Finished {
     if let Err(e) = check_remote_version(repo, b).await {
         return Finished::failed(e);
+    }
+    let url = borg::server_repo_url(repo);
+    let listed = step!(server_borg(d, repo, b, b.list_args(), run, stop).await);
+    if listed.ok() {
+        d.log(run, format!("repo {} already exists at {url}", repo.name));
+        return match d.db.mark_exists(&repo.name, now()) {
+            Ok(()) => {
+                d.auto_init();
+                Finished::ok()
+            }
+            Err(e) => Finished::failed(e),
+        };
+    }
+    if !listed
+        .last_error
+        .as_deref()
+        .is_some_and(|e| b.is_missing_repo_error(e))
+    {
+        return Finished::failed(listed.error("looking for the repo"));
+    }
+    if auto {
+        match d.db.repo_state(&repo.name, now()) {
+            Ok(s) if s.exists_since.is_some() => return Finished::failed(missing_known_repo(repo)),
+            Ok(_) => {}
+            Err(e) => return Finished::failed(e),
+        }
     }
     // borg 1's init makes parent dirs itself; borg 2's repo-create doesn't.
     if let RepoLocation::Local { path } = &repo.location
@@ -319,16 +364,34 @@ async fn init(
     {
         return Finished::failed(format!("{}: {e}", parent.display()));
     }
-    d.log(
-        run,
-        format!("creating repo at {}", borg::server_repo_url(repo)),
-    );
-    let r = step!(server_borg(d, repo, b, b.init_args(), run, stop).await);
+    let r = match src {
+        None => {
+            d.log(run, format!("creating repo at {url}"));
+            step!(server_borg(d, repo, b, b.init_args(), run, stop).await)
+        }
+        Some(src) => {
+            let (create, _, extra) = match migrate_commands(repo, src, b) {
+                Ok(c) => c,
+                Err(e) => return Finished::failed(e),
+            };
+            d.log(
+                run,
+                format!(
+                    "creating repo at {url} from {}'s key material (migrate_from)",
+                    src.name
+                ),
+            );
+            step!(server_borg_with(d, repo, b, create, extra, run, stop).await)
+        }
+    };
     if !r.ok() {
         return Finished::failed(r.error("init"));
     }
     // A new repo: whatever the index held under this name is stale.
-    if let Err(e) = d.db.clear_archives(&repo.name) {
+    if let Err(e) =
+        d.db.clear_archives(&repo.name)
+            .and_then(|_| d.db.mark_exists(&repo.name, now()))
+    {
         return Finished::failed(e);
     }
     d.log(
@@ -336,7 +399,21 @@ async fn init(
         "repo created (repokey: the key is in the repo, protected by the passphrase; \
          keep a copy of the passphrase outside this server)",
     );
+    // A repo waiting on this one (its migrate_from) can be created now.
+    d.auto_init();
     Finished::ok()
+}
+
+/// The error for a repo borg-cube has used before that isn't there now.
+pub fn missing_known_repo(repo: &Repo) -> String {
+    format!(
+        "repo {} existed before but is missing at {}: is its disk mounted and the path \
+         right? borg-cube doesn't create it again on its own; `borg-cube msg init {}` \
+         makes a new, empty repo there",
+        repo.name,
+        borg::server_repo_url(repo),
+        repo.name
+    )
 }
 
 fn refuse_if_frozen(d: &Daemon, repo: &Repo, what: &str) -> Result<(), String> {
@@ -393,6 +470,9 @@ pub async fn reconcile(
             diff.missing.len()
         ),
     );
+    if let Err(e) = d.db.mark_exists(&repo.name, now()) {
+        return Ok(Err(e));
+    }
     if let (Some(after), false) = (tamper_after, diff.missing.is_empty()) {
         let reason = index::freeze_reason(&diff.missing, after);
         d.freeze(&repo.name, &reason);
@@ -540,21 +620,16 @@ async fn unfreeze(
 /// Copy a borg 1 repo's archives into this borg 2 repo: create it from the
 /// old repo's key material if it doesn't exist, then `transfer` (which
 /// only copies what is missing, so it can be run again).
-async fn migrate(
-    d: &Arc<Daemon>,
+type Env = Vec<(String, String)>;
+
+/// The `repo-create` and `transfer` arguments for filling `repo` (borg 2)
+/// from `src` (borg 1), and the environment both need to read `src`.
+fn migrate_commands(
     repo: &Repo,
     src: &Repo,
     b: &dyn BorgBackend,
-    run: &str,
-    stop: &mut Stop,
-) -> Finished {
-    if let Err(e) = check_remote_version(repo, b).await {
-        return Finished::failed(e);
-    }
-    let src_pass = match secrets::passphrase(&src.name) {
-        Ok(p) => p,
-        Err(e) => return Finished::failed(e),
-    };
+) -> Result<(Vec<String>, Vec<String>, Env), String> {
+    let src_pass = secrets::passphrase(&src.name)?;
     // borg 2 reads the old repo too, so its URL is in borg 2's syntax.
     let other = borg::url_for(b, src);
     let mut extra = vec![("BORG_OTHER_PASSPHRASE".to_string(), src_pass)];
@@ -567,10 +642,29 @@ async fn migrate(
             }
         }
     }
-    let Some(create) = b.migrate_args(&other, true) else {
-        return Finished::failed(format!("repo {} can't be a migration target", repo.name));
+    let (Some(create), Some(transfer)) =
+        (b.migrate_args(&other, true), b.migrate_args(&other, false))
+    else {
+        return Err(format!("repo {} can't be a migration target", repo.name));
     };
-    let transfer = b.migrate_args(&other, false).expect("same backend");
+    Ok((create, transfer, extra))
+}
+
+async fn migrate(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    src: &Repo,
+    b: &dyn BorgBackend,
+    run: &str,
+    stop: &mut Stop,
+) -> Finished {
+    if let Err(e) = check_remote_version(repo, b).await {
+        return Finished::failed(e);
+    }
+    let (create, transfer, extra) = match migrate_commands(repo, src, b) {
+        Ok(c) => c,
+        Err(e) => return Finished::failed(e),
+    };
 
     if let RepoLocation::Local { path } = &repo.location
         && let Some(parent) = path.parent()

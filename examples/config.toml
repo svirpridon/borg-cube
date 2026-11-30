@@ -18,7 +18,7 @@ origin = "https://backup.example.com"   # what the browser uses; sets the passke
 
 # ---------------------------------------------------------------- repos
 # A repo is local (/srv/borg/<name>) unless it has `remote`. Each needs the
-# secret borg-cube-passphrase-<name>. Create it once: borg-cube msg init <name>
+# secret borg-cube-passphrase-<name>. borg-cube creates a new repo itself.
 
 [repos.laptop]
 

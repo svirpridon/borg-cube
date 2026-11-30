@@ -204,8 +204,7 @@ Notes:
 - Threat note: the server's SSH key can prune, so whoever owns the
   borg-cube server can destroy the offsite copy. If rsync.net allows it,
   restrict the key's entry there (e.g. `command=`/`restrict`) as far as
-  borg's needs permit. rsync.net's ZFS snapshots
-  are the defence for that; document turning them on.
+  borg's needs permit.
 
 ### Several repos per host
 
@@ -227,7 +226,7 @@ Notes:
 ### Mounting on the client
 
 - **Mount** is in the UI per (host, repo) and per archive, and in the CLI
-  as `borg-cube msg mount <host> <repo> [<archive>]`. Either starts a
+  as `borg-cube msg mount <host> [<archive>] [--repo R]`. Either starts a
   long-lived mount job: same master connection,
   listener and forward as a create; the bootstrap runs
   `exec <mount_command...> mount --foreground <version-specific args> <repo or archive> <mount_point>`.
@@ -293,7 +292,7 @@ all three cases. Only `ssh.user` and `borg_command` differ.
 |---|---|---|
 | `create` | client | through the tunnel |
 | `mount` | client | through the tunnel, on demand (UI or CLI) |
-| `init` / `repo-create` | server | local, or over the server's SSH for remote repos (repokey mode) |
+| `init` / `repo-create` | server | automatically for repos new to the config (or `msg init`); local, or over the server's SSH for remote repos (repokey mode) |
 | list archives | server | `list --json` / `repo-list --json` into SQLite |
 | prune / compact | server | after the client session, under the repo lock |
 | check | server | on its own schedule |
@@ -655,10 +654,10 @@ them all.
 | `mounts` | active mounts and time left |
 | `run <host> [<repo>]` | start a session now, for all of the host's targets or one |
 | `cancel <run>` | cancel a running job, with full teardown |
-| `mount <host> <repo> [<archive>] [--for 2h]` | mount on the client; returns once mounted and prints the client path |
-| `unmount <host> <repo>` | end a mount |
-| `restore <host> <repo> <archive> [<path>…] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<repo>-<time>`) |
-| `extend <host> <repo> [--for 1h]` | add time to a mount |
+| `mount <host> [<archive>] [--repo R] [--for 2h]` | mount on the client (repo: the host's first, unless `--repo`); returns once mounted and prints the client path |
+| `unmount <host> [--repo R]` | end a mount |
+| `restore <host> <archive> [<path>…] [--repo R] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<repo>-<time>`) |
+| `extend <host> [--repo R] [--for 1h]` | add time to a mount |
 | `prune <repo>`, `compact <repo>`, `check <repo>` | maintenance now |
 | `reindex [<repo>]` | rebuild archive rows from the repo |
 | `unfreeze <repo>` | clear a tamper freeze, after a human has looked |
@@ -1075,7 +1074,9 @@ borg 1 repo (again: a no-op). What borg 2 (b25) turned out to need:
 - Prune with only `hourly` set keeps the oldest archive under a
   `yearly[oldest]` rule; set the retention you mean.
 - Client mounts need llfuse, pyfuse3 or mfusepy in borg 2's environment.
-- **migrate:** `repo-create --other-repo <old> --from-borg1`, then
+- **migrate:** the borg 2 repo names its source with `migrate_from`
+  (decision 38), and is created with `repo-create --other-repo <old>
+  --from-borg1`, then
   `transfer --other-repo <old> --from-borg1 --recompress never
   --chunker-params buzhash,19,23,21,4095`. borg 1's `repokey-blake2` hashes
   chunk ids with BLAKE2, which borg 2 doesn't offer, so the data is
@@ -1265,5 +1266,20 @@ Made:
 34. No built-in notifications (see "Notifications"); the UI, `msg status`
     and `msg event-stream` cover it for now.
 35. Restore extracts into a new or empty directory only.
+36. Repos are created automatically: on start and on every config reload,
+    each repo borg-cube has never seen exist gets an `init` run, which
+    adopts a repo that's already there. `repo_state.exists_since` records
+    the first time borg-cube saw it exist (an init, or any successful
+    listing); a repo with it set that goes missing fails its jobs instead
+    of being created again. `msg init` stays as the explicit override.
+37. Host commands (`mount`, `unmount`, `extend`, `restore`) take the repo
+    as `--repo`, defaulting to the host's first repo, so the common case
+    is `msg mount laptop` rather than `msg mount laptop laptop`.
+38. A borg 2 repo that takes a borg 1 repo's archives says so in the config
+    (`migrate_from = "<borg 1 repo>"`), so the automatic init creates it
+    from that repo's key material (`repo-create --other-repo --from-borg1`)
+    rather than as an unrelated repo, and only after the source exists.
+    `msg migrate <repo>` takes the source from there and refuses a repo
+    without it.
 
 Still open: none.
