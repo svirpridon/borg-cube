@@ -81,7 +81,7 @@ crates.io; publishing it is undecided, but nothing should stop it.
  │  ├ runner ──────────── ControlMaster ─────────────▶│   │                            │
  │  │   └ job socket listener       │                 │   ├ -R /tmp/borg-cube.X/s.sock │
  │  │       ├ borg serve (local     │◀── forwarded ───│   │      ▲                     │
- │  │       │   repo, restricted)   │    unix socket  │   │      │ socat/python relay  │
+ │  │       │   repo, restricted)   │    unix socket  │   │      │ socat relay         │
  │  │       └ ssh → offsite         │                 │   │      │ (BORG_RSH)          │
  │  │           borg serve ─────────┼──┐              │   ├ <borg_command> create      │
  │  ├ maintenance (prune/compact/   │  │              │   │  e.g. systemd-inhibit ...  │
@@ -111,8 +111,8 @@ it (see "Several repos per host").
    keys come from the TOML (see "Host keys"), so the command also carries
    `-o HostKeyAlias=borg-cube.host.<name> -o UserKnownHostsFile=$RUNTIME/known_hosts
    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes`.
-2. **Preflight over the master:** `uname`, `<borg_command> --version`, find a
-   relay (`socat`, else `python3`, else `nc -U`), `mktemp -d
+2. **Preflight over the master:** `uname`, `<borg_command> --version`, check
+   that `socat` (the relay) is installed, `mktemp -d
    /tmp/borg-cube.XXXXXX` (mode 0700). Refuse a client borg whose major
    version differs from the repo's `borg_version`. **Sweep leftovers** from
    an earlier job that died without teardown: `/tmp/borg-cube.*` dirs owned
@@ -415,7 +415,6 @@ applies, and a host's list is added to it.
 | host | `probe_every` | `"15m"` |
 | host | `borg_command` | `["borg"]` |
 | host | `mount_command` | same as `borg_command` |
-| host | `relay` | `"auto"` (`socat`, `python3`, `nc`) |
 | host | `mount_point` | `<home of ssh.user>/borg-cube` |
 | host | `mount_max` | `"4h"` |
 | host | `exclude`, `pre_hook`, `post_hook` | `[]` (hooks: an argv run on the client before / after the session's creates) |
@@ -1279,5 +1278,9 @@ Made:
     rather than as an unrelated repo, and only after the source exists.
     `msg migrate <repo>` takes the source from there and refuses a repo
     without it.
+39. The client relay is `socat`, required next to borg; the `relay`
+    setting and the python3 / `nc -U` fallbacks are gone (one tested path;
+    `nc -U` differs between nc implementations). The server needs no
+    relay: the daemon is the listener.
 
 Still open: none.

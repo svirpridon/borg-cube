@@ -83,8 +83,8 @@ for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
 
 ## Client setup
 
-Each client needs sshd, borg (same major version as the repo), and one of
-`socat`, `python3` or `nc -U` as the socket relay. In its `sshd_config`:
+Each client needs sshd, borg (same major version as the repo) and `socat`
+(it connects borg to the tunnel's socket). In its `sshd_config`:
 
 ```
 AllowTcpForwarding remote        # or yes: OpenSSH refuses -R unix sockets when it is "no"

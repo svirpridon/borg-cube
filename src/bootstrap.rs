@@ -3,7 +3,6 @@
 //! the passphrase only appears inside the script text, in an `export`
 //! (a shell builtin), and reaches borg through its environment.
 
-use crate::config::Relay;
 use crate::shell::{join, quote};
 
 /// Client-side dirs older than this are leftovers from a job that died
@@ -16,9 +15,7 @@ pub fn preflight_script(borg_command: &[String]) -> String {
         r#"set -u
 echo "uname=$(uname -sm)"
 echo "borg=$({borg} --version </dev/null 2>&1 | head -n 1)"
-for r in socat python3 nc; do
-  command -v "$r" >/dev/null 2>&1 && echo "relay=$r"
-done
+command -v socat >/dev/null 2>&1 && echo "socat=yes"
 echo "home=$HOME"
 [ -c /dev/fuse ] && echo "fuse=yes"
 for f in fusermount3 fusermount; do
@@ -35,7 +32,8 @@ d=$(mktemp -d /tmp/borg-cube.XXXXXX) && echo "dir=$d"
 pub struct Preflight {
     pub uname: String,
     pub borg_version: String,
-    pub relays: Vec<String>,
+    /// The relay between borg's ssh and the job socket.
+    pub socat: bool,
     pub dir: Option<String>,
     pub home: String,
     /// /dev/fuse exists (mounts need it).
@@ -50,7 +48,7 @@ pub fn parse_preflight(stdout: &str) -> Preflight {
         match line.split_once('=') {
             Some(("uname", v)) => p.uname = v.into(),
             Some(("borg", v)) => p.borg_version = v.into(),
-            Some(("relay", v)) => p.relays.push(v.into()),
+            Some(("socat", "yes")) => p.socat = true,
             Some(("home", v)) => p.home = v.into(),
             Some(("fuse", "yes")) => p.fuse = true,
             Some(("fusermount", v)) => p.fusermount = Some(v.into()),
@@ -61,62 +59,14 @@ pub fn parse_preflight(stdout: &str) -> Preflight {
     p
 }
 
-/// Pick the relay to use, given the host's setting and what preflight found.
-pub fn choose_relay(want: Relay, found: &[String]) -> Result<Relay, String> {
-    let has = |n: &str| found.iter().any(|f| f == n);
-    let pick = match want {
-        Relay::Auto => [Relay::Socat, Relay::Python3, Relay::Nc]
-            .into_iter()
-            .find(|r| has(relay_name(*r))),
-        r => has(relay_name(r)).then_some(r),
-    };
-    pick.ok_or_else(|| match want {
-        Relay::Auto => "no relay on the client: install socat (or python3, or nc with -U)".into(),
-        r => format!("relay {} not found on the client", relay_name(r)),
-    })
-}
-
-fn relay_name(r: Relay) -> &'static str {
-    match r {
-        Relay::Auto => "auto",
-        Relay::Socat => "socat",
-        Relay::Python3 => "python3",
-        Relay::Nc => "nc",
-    }
-}
-
-const PY_RELAY: &str = r#"import os, socket, sys, threading
-s = socket.socket(socket.AF_UNIX)
-s.connect(sys.argv[1])
-def up():
-    while True:
-        d = os.read(0, 65536)
-        if not d:
-            s.shutdown(socket.SHUT_WR)
-            return
-        s.sendall(d)
-threading.Thread(target=up, daemon=True).start()
-while True:
-    d = s.recv(65536)
-    if not d:
-        break
-    os.write(1, d)
-"#;
-
-fn relay_body(relay: Relay, sock: &str) -> String {
-    match relay {
-        Relay::Socat | Relay::Auto => {
-            format!("exec socat - {}", quote(&format!("UNIX-CONNECT:{sock}")))
-        }
-        Relay::Python3 => format!("exec python3 -c {} {}", quote(PY_RELAY), quote(sock)),
-        Relay::Nc => format!("exec nc -U {}", quote(sock)),
-    }
+/// The relay borg runs as its ssh: it connects borg to the job socket.
+fn relay_body(sock: &str) -> String {
+    format!("exec socat - {}", quote(&format!("UNIX-CONNECT:{sock}")))
 }
 
 pub struct Job<'a> {
     /// The private dir from preflight (`/tmp/borg-cube.XXXXXX`).
     pub dir: &'a str,
-    pub relay: Relay,
     pub passphrase_env: &'a str,
     pub passphrase: &'a str,
     pub repo_url: &'a str,
@@ -140,7 +90,7 @@ pub fn job_script(j: &Job) -> String {
         "cat > {} <<'BORG_CUBE_RELAY'\n#!/bin/sh\n",
         quote(&relay)
     ));
-    s.push_str(&relay_body(j.relay, &sock));
+    s.push_str(&relay_body(&sock));
     s.push_str("\nBORG_CUBE_RELAY\n");
     s.push_str(&format!("chmod 700 {}\n", quote(&relay)));
     s.push_str(&format!(
@@ -171,7 +121,6 @@ mod tests {
     fn job(argv: &[String]) -> String {
         job_script(&Job {
             dir: "/tmp/borg-cube.AbC123",
-            relay: Relay::Socat,
             passphrase_env: "BORG_PASSPHRASE",
             passphrase: PASS,
             repo_url: "ssh://borg-cube/srv/borg/laptop",
@@ -222,7 +171,6 @@ mod tests {
         ];
         let s = job_script(&Job {
             dir: &d,
-            relay: Relay::Nc,
             passphrase_env: "BORG_PASSPHRASE",
             passphrase: PASS,
             repo_url: "ssh://borg-cube/./borg/laptop",
@@ -247,38 +195,28 @@ mod tests {
         assert!(out.contains("repo=ssh://borg-cube/./borg/laptop\n"));
         assert!(out.contains("args=create\n"));
         let relay = std::fs::read_to_string(dir.join("relay")).unwrap();
-        assert!(relay.contains(&format!("exec nc -U {d}/s.sock")), "{relay}");
+        assert!(
+            relay.contains(&format!("exec socat - UNIX-CONNECT:{d}/s.sock")),
+            "{relay}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preflight_parsing() {
         let p = parse_preflight(
-            "uname=Linux x86_64\nborg=borg 1.4.3\nrelay=socat\nrelay=python3\nhome=/home/me\nfuse=yes\nfusermount=fusermount3\ndir=/tmp/borg-cube.Ab12Cd\n",
+            "uname=Linux x86_64\nborg=borg 1.4.3\nsocat=yes\nhome=/home/me\nfuse=yes\nfusermount=fusermount3\ndir=/tmp/borg-cube.Ab12Cd\n",
         );
         assert_eq!(p.home, "/home/me");
         assert!(p.fuse);
         assert_eq!(p.fusermount.as_deref(), Some("fusermount3"));
         assert_eq!(p.borg_version, "borg 1.4.3");
-        assert_eq!(p.relays, vec!["socat", "python3"]);
+        assert!(p.socat);
         assert_eq!(p.dir.as_deref(), Some("/tmp/borg-cube.Ab12Cd"));
         assert_eq!(
             parse_preflight("dir=/etc\n").dir,
             None,
             "only accept our own dirs"
-        );
-    }
-
-    #[test]
-    fn relay_choice() {
-        let found = vec!["python3".to_string(), "nc".to_string()];
-        assert_eq!(choose_relay(Relay::Auto, &found), Ok(Relay::Python3));
-        assert_eq!(choose_relay(Relay::Nc, &found), Ok(Relay::Nc));
-        assert!(choose_relay(Relay::Socat, &found).is_err());
-        assert!(
-            choose_relay(Relay::Auto, &[])
-                .unwrap_err()
-                .contains("install socat")
         );
     }
 

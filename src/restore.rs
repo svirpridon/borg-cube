@@ -178,7 +178,6 @@ async fn steps(
     let env = backend.non_interactive_env();
     let script = bootstrap::job_script(&bootstrap::Job {
         dir: &t.dir,
-        relay: t.relay,
         passphrase_env: backend.passphrase_env(),
         passphrase: &passphrase,
         repo_url: &t.url,
