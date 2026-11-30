@@ -4,17 +4,25 @@
 FROM docker.io/library/alpine:3.22
 
 RUN apk add --no-cache bash borgbackup openssh-client openssh-server socat tini \
+      py3-llfuse fuse sudo \
  && rm -f /etc/ssh/ssh_host_* \
  && adduser -D -s /bin/sh me \
  && adduser -D -s /bin/sh borg \
- && sed -i -e 's/^me:!/me:*/' -e 's/^borg:!/borg:*/' /etc/shadow
+ && adduser -D -s /bin/sh backup \
+ && adduser -D -s /bin/sh other \
+ && sed -i -e 's/^me:!/me:*/' -e 's/^borg:!/borg:*/' -e 's/^backup:!/backup:*/' -e 's/^root:!/root:*/' -e 's/^root::/root:*:/' /etc/shadow
+
+# User + sudo mode (PLAN.md "Client login modes"): `backup` may run borg as
+# root, keeping only the three variables the bootstrap sets.
+RUN printf '%s\n' 'backup ALL=(root) NOPASSWD:SETENV: /usr/bin/borg' > /etc/sudoers.d/borg-cube \
+ && chmod 440 /etc/sudoers.d/borg-cube
 
 # Client sshd as PLAN.md asks: keys only, -R forwarding only. OpenSSH 10
 # refuses -R unix-socket forwards when AllowTcpForwarding is "no".
 RUN printf '%s\n' \
       'PasswordAuthentication no' \
       'KbdInteractiveAuthentication no' \
-      'PermitRootLogin no' \
+      'PermitRootLogin prohibit-password' \
       'AllowTcpForwarding remote' \
       'AllowStreamLocalForwarding yes' \
       'X11Forwarding no' \
@@ -25,6 +33,16 @@ RUN printf '%s\n' \
 RUN printf '%s\n' '#!/bin/sh' \
       'if [ "$1" = create ]; then shift; exec borg create --upload-ratelimit 2000 "$@"; fi' \
       'exec borg "$@"' > /usr/local/bin/slowborg && chmod 755 /usr/local/bin/slowborg
+
+# A compromised client: on `create`, it first deletes the repo's oldest
+# archive through the same tunnel. The tamper check must catch it.
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ "$1" = create ]; then' \
+      '  a=$(borg list --short | head -n 1)' \
+      '  [ -n "$a" ] && borg delete "::$a" && echo "evilborg deleted $a" >&2' \
+      '  shift; exec borg create "$@"' \
+      'fi' \
+      'exec borg "$@"' > /usr/local/bin/evilborg && chmod 755 /usr/local/bin/evilborg
 
 COPY tests/integration/watch.sh /test/watch.sh
 

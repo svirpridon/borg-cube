@@ -11,74 +11,11 @@
 #
 # Usage: tests/integration/m1.sh   (builds the musl binary first)
 #        KEEP=1 to leave containers running.
-set -euo pipefail
-repo_root=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$repo_root"
+source "$(dirname "$0")/lib.sh"
 
-img=localhost/borg-cube-test
-net=bc-test
-names=(bc-server bc-client bc-offsite)
-work=$(mktemp -d)
-fail=0
-
-cleanup() {
-  if [[ ${KEEP-} != 1 ]]; then
-    podman rm -f -t 0 "${names[@]}" >/dev/null 2>&1 || true
-    podman network rm "$net" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$work"
-}
-trap cleanup EXIT
-
-step() { printf '\n== %s\n' "$*"; }
-ok()   { printf '  ok    %s\n' "$*"; }
-bad()  { printf '  FAIL  %s\n' "$*"; fail=1; }
-check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
-x()    { podman exec "$@"; }
-msg()  { podman exec bc-server borg-cube msg "$@"; }
-
-step "build"
-cargo=(cargo); command -v mise >/dev/null && cargo=(mise exec -- cargo)
-"${cargo[@]}" build -q --release --target x86_64-unknown-linux-musl
-bin=$repo_root/target/x86_64-unknown-linux-musl/release/borg-cube
-podman build -q -t "$img" -f tests/integration/Containerfile . >/dev/null
-ok "binary $(du -h "$bin" | cut -f1), image $img"
-
-step "client and offsite"
-podman rm -f -t 0 "${names[@]}" >/dev/null 2>&1 || true
-podman network rm "$net" >/dev/null 2>&1 || true
-podman network create "$net" >/dev/null
-for role in client offsite; do
-  podman run -d --name "bc-$role" --hostname "$role" --network "$net" --network-alias "$role" "$img" >/dev/null
-done
-for _ in $(seq 50); do
-  x bc-client test -f /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null &&
-    x bc-offsite test -f /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null && break
-  sleep 0.1
-done
-client_key=$(x bc-client cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)
-offsite_key=$(x bc-offsite cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)
-
-# Server-side secrets and config, bind-mounted like podman secrets would be.
-mkdir -p "$work/etc" "$work/secrets"
-ssh-keygen -q -t ed25519 -N '' -C test -f "$work/secrets/borg-cube-ssh-key"
-for r in laptop laptop-offsite slow; do
-  (umask 077; head -c 32 /dev/urandom | base64 | tr -d '/+=' > "$work/secrets/borg-cube-passphrase-$r")
-done
-pub=$(cut -d' ' -f1,2 "$work/secrets/borg-cube-ssh-key.pub")
-rm "$work/secrets/borg-cube-ssh-key.pub"
-
-x bc-client sh -c "install -d -o me -g me -m 700 /home/me/.ssh &&
-  echo 'restrict,port-forwarding $pub' > /home/me/.ssh/authorized_keys &&
-  chown me:me /home/me/.ssh/authorized_keys && chmod 600 /home/me/.ssh/authorized_keys"
-x bc-offsite sh -c "install -d -o borg -g borg -m 700 /home/borg/.ssh /home/borg/repos &&
-  echo 'restrict $pub' > /home/borg/.ssh/authorized_keys &&
-  chown borg:borg /home/borg/.ssh/authorized_keys && chmod 600 /home/borg/.ssh/authorized_keys"
-x bc-client sh -c 'mkdir -p /home/me/data/sub &&
-  for i in 1 2 3; do head -c 64000000 /dev/urandom > /home/me/data/file$i; done &&
-  echo hello > /home/me/data/sub/hello.txt && echo junk > /home/me/data/junk.skip &&
-  echo cache > /home/me/data/sub/x.tmp && chown -R me:me /home/me/data &&
-  echo secret > /home/me/data/root-only && chmod 600 /home/me/data/root-only'
+build
+machines laptop laptop-offsite slow
+client_data 64
 
 cat > "$work/etc/config.toml" <<EOF
 exclude = ["*.skip"]
@@ -92,43 +29,35 @@ remote = { user = "borg", host = "offsite", path = "/home/borg/repos/laptop", ho
 [repos.slow]
 
 [hosts.laptop]
-repos   = ["laptop", "laptop-offsite"]
-ssh     = { user = "me", host = "client", host_key = "$client_key" }
-sources = ["/home/me/data"]
-exclude = ["*.tmp"]
+repos    = ["laptop", "laptop-offsite"]
+ssh      = { user = "me", host = "client", host_key = "$client_key" }
+sources  = ["/home/me/data"]
+exclude  = ["*.tmp"]
+schedule = "manual"
 
 [hosts.slow]
 repos        = ["slow"]
 ssh          = { user = "me", host = "client", host_key = "$client_key" }
 borg_command = ["slowborg"]
 sources      = ["/home/me/data"]
+schedule     = "manual"
 
 [hosts.badkey]                    # the offsite machine's key: must be refused
-repos   = ["slow"]
-ssh     = { user = "me", host = "client", host_key = "$offsite_key" }
-sources = ["/home/me/data"]
+repos    = ["slow"]
+ssh      = { user = "me", host = "client", host_key = "$offsite_key" }
+sources  = ["/home/me/data"]
+schedule = "manual"
 EOF
-ok "done"
 
-step "server: borg-cube daemon under tini"
-podman run -d --name bc-server --hostname borg-cube --network "$net" \
-  -v "$bin:/usr/local/bin/borg-cube:ro" \
-  -v "$work/etc:/etc/borg-cube:ro" \
-  -v "$work/secrets:/run/secrets:ro" \
-  "$img" /sbin/tini -- borg-cube daemon >/dev/null
-for _ in $(seq 50); do msg version >/dev/null 2>&1 && break; sleep 0.1; done
-check "daemon answers (msg version)" sh -c 'podman exec bc-server borg-cube msg version >/dev/null'
+start_server
 v=$(msg version --json)
 check "version --json has cli and daemon" grep -q '"daemon":"0.1.0"' <<<"$v"
 check "validate --print shows resolved defaults" sh -c "podman exec bc-server borg-cube validate --print | grep -q 'probe_every = \"15m\"'"
 
-step "init repos (server-side borg; M2 makes this a command)"
-rsh='ssh -F /dev/null -i /run/borg-cube/ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.laptop-offsite -o BatchMode=yes'
-x bc-server sh -c 'mkdir -p /srv/borg && for r in laptop slow; do
-  BORG_PASSPHRASE=$(cat /run/secrets/borg-cube-passphrase-$r) borg init -e repokey-blake2 /srv/borg/$r; done' >/dev/null
-x bc-server sh -c "BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-laptop-offsite) BORG_RSH='$rsh' \
-  borg init -e repokey-blake2 ssh://borg@offsite/home/borg/repos/laptop" >/dev/null
-ok "local laptop, local slow, offsite laptop"
+step "init repos (msg init)"
+for r in laptop slow laptop-offsite; do
+  check "init $r" sh -c "podman exec bc-server borg-cube msg init $r --wait >/dev/null"
+done
 
 step "start process watchers"
 for n in "${names[@]}"; do podman exec -d "$n" sh /test/watch.sh /watch >/dev/null; done
@@ -138,17 +67,16 @@ ok "sampling /proc on all three"
 step "backup: msg run laptop --wait (local + offsite in one session)"
 if out=$(msg run laptop --wait 2>&1); then ok "run exited 0"; else bad "run exited non-zero"; fi
 sed 's/^/    /' <<<"$out" | grep -v '^\s*$' | tail -12
+wait_idle
 runs=$(msg runs --host laptop --json)
-check "two runs, both succeeded with warnings (unreadable file)" \
-  test "$(grep -o '"status":"SucceededWithWarnings"' <<<"$runs" | wc -l)" = 2
-files=$(x bc-server sh -c 'export BORG_PASSPHRASE=$(cat /run/secrets/borg-cube-passphrase-laptop);
-  borg list --short /srv/borg/laptop::$(borg list --short --last 1 /srv/borg/laptop)')
+check "two creates, both succeeded with warnings (unreadable file)" \
+  test "$(grep -o '"kind":"create","started":[0-9]*,"ended":[0-9]*,"status":"SucceededWithWarnings"' <<<"$runs" | wc -l)" = 2
+files=$(server_borg laptop 'list --short ::$(borg list --short --last 1)')
 check "local archive has the client's files" grep -q 'sub/hello.txt' <<<"$files"
 check "global exclude applied (*.skip)" bash -c "! grep -q junk.skip <<<'$files'"
 check "host exclude applied (*.tmp)" bash -c "! grep -q x.tmp <<<'$files'"
-check "archive is named after the host" bash -c "x() { :; }; podman exec bc-server sh -c 'BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-laptop) borg list --short /srv/borg/laptop' | grep -q '^laptop-'"
-n2=$(x bc-server sh -c "BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-laptop-offsite) BORG_RSH='$rsh' \
-  borg list --short ssh://borg@offsite/home/borg/repos/laptop" | wc -l)
+check "archive is named after the host" grep -q '^laptop-' <<<"$(server_borg laptop list --short)"
+n2=$(server_borg laptop-offsite list --short | wc -l)
 check "offsite repo has an archive" test "$n2" -ge 1
 check "status shows last success for both targets" \
   test "$(msg status --json | grep -o '"last_success":[0-9]' | wc -l)" = 2
@@ -156,28 +84,6 @@ check "status shows last success for both targets" \
 step "wrong host key"
 if msg run badkey --wait >/dev/null 2>&1; then bad "run with a wrong host key succeeded"; else ok "run failed"; fi
 check "error names the host key mismatch" sh -c "podman exec bc-server borg-cube msg runs --host badkey --json | grep -q 'host key mismatch for borg-cube.host.badkey'"
-
-clean_both_ends() {
-  local label=$1
-  left=$(x bc-client sh -c 'ls -d /tmp/borg-cube.* 2>/dev/null' || true)
-  check "$label: client has no /tmp/borg-cube.* dirs" test -z "$left"
-  procs=$(x bc-client sh -c 'ps -o args | grep -E "[b]org create|[s]ocat " || true')
-  check "$label: no borg or relay left on the client" test -z "$procs"
-  if [[ ${2-} != server-stopped ]]; then
-    procs=$(x bc-server sh -c 'ps -o args | grep -E "[b]org serve|[s]sh .*-S|[s]sh .*-M" || true')
-    check "$label: no borg serve or ssh left on the server" test -z "$procs"
-    left=$(x bc-server sh -c 'cd /run/borg-cube && ls | grep -v -x -e control.sock -e ssh-key -e known_hosts' || true)
-    check "$label: server runtime dir has only control.sock, ssh-key, known_hosts" test -z "$left"
-  fi
-}
-
-wait_for_create() { # run id
-  for _ in $(seq 100); do
-    msg log "$1" 2>/dev/null | grep -q 'borg create ->' && return 0
-    sleep 0.1
-  done
-  return 1
-}
 
 step "cancel mid-run"
 id=$(msg run slow --json | grep -o '"runs":\["[^"]*' | cut -d'"' -f4)
@@ -221,6 +127,4 @@ check "daemon logged shutdown complete" grep -q 'shutdown complete' <<<"$logs"
 check "run marked Interrupted" grep -q "run=\"$id\".*status=Interrupted" <<<"$logs"
 clean_both_ends "after SIGTERM" server-stopped
 
-echo
-if [[ $fail == 0 ]]; then echo "M1 integration: all checks passed"; else echo "M1 integration: FAILED"; fi
-exit $fail
+finish M1

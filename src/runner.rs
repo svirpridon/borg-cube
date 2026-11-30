@@ -7,127 +7,79 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
 
 use crate::bootstrap;
 use crate::borg::{self, CreateSpec};
 use crate::config::{Config, Host, Repo};
-use crate::daemon::{Daemon, Finished};
+use crate::daemon::Daemon;
 use crate::hostkeys;
-use crate::ipc::RunStatus;
+use crate::ipc::{ArchiveInfo, ArchiveSizes, RunStatus};
+use crate::job::{Finished, STOP_GRACE, Stop};
+use crate::maint;
 use crate::paths;
 use crate::secrets;
-use crate::shell::quote;
+use crate::shell::{join, quote};
 use crate::ssh::{Master, Target};
 use crate::tunnel::{self, Listener, LogFn};
 
-/// How long a cancelled or interrupted borg gets to save a checkpoint.
-const STOP_GRACE: Duration = Duration::from_secs(20);
 /// Each teardown step on the client.
-const TEARDOWN_STEP: Duration = Duration::from_secs(15);
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Reason {
-    Cancelled,
-    Shutdown,
-}
-
-impl Reason {
-    fn status(self) -> RunStatus {
-        match self {
-            Reason::Cancelled => RunStatus::Cancelled,
-            Reason::Shutdown => RunStatus::Interrupted,
-        }
-    }
-    fn text(self) -> &'static str {
-        match self {
-            Reason::Cancelled => "cancelled",
-            Reason::Shutdown => "interrupted: daemon shutting down",
-        }
-    }
-}
-
-/// Fires on a session cancel or on daemon shutdown.
-struct Stop {
-    cancel: watch::Receiver<bool>,
-    shutdown: watch::Receiver<bool>,
-    cancel_open: bool,
-    shutdown_open: bool,
-}
-
-impl Stop {
-    fn now(&self) -> Option<Reason> {
-        if *self.shutdown.borrow() {
-            Some(Reason::Shutdown)
-        } else if *self.cancel.borrow() {
-            Some(Reason::Cancelled)
-        } else {
-            None
-        }
-    }
-
-    async fn stopped(&mut self) -> Reason {
-        loop {
-            if let Some(r) = self.now() {
-                return r;
-            }
-            tokio::select! {
-                r = self.cancel.changed(), if self.cancel_open => {
-                    if r.is_err() { self.cancel_open = false }
-                }
-                r = self.shutdown.changed(), if self.shutdown_open => {
-                    if r.is_err() { self.shutdown_open = false }
-                }
-                else => std::future::pending::<()>().await,
-            }
-        }
-    }
-
-    async fn or_stop<T>(&mut self, fut: impl std::future::Future<Output = T>) -> Result<T, Reason> {
-        tokio::select! {
-            v = fut => Ok(v),
-            r = self.stopped() => Err(r),
-        }
-    }
-}
+pub const TEARDOWN_STEP: Duration = Duration::from_secs(15);
 
 fn failed(e: impl Into<String>) -> Finished {
-    Finished {
-        status: RunStatus::Failed,
-        exit_code: None,
-        error: Some(e.into()),
-        archive: None,
+    Finished::failed(e)
+}
+
+fn stopped(r: crate::job::Reason) -> Finished {
+    Finished::stopped(r)
+}
+
+pub fn target(host: &Host) -> Target {
+    Target {
+        user: host.ssh.user.clone(),
+        host: host.ssh.host.clone(),
+        port: host.ssh.port,
+        alias: hostkeys::host_alias(&host.name),
     }
 }
 
-fn stopped(r: Reason) -> Finished {
-    Finished {
-        status: r.status(),
-        exit_code: None,
-        error: Some(r.text().into()),
-        archive: None,
+/// Run a hook on the client over the master. Its output goes to the log.
+async fn hook(
+    d: &Arc<Daemon>,
+    m: &Master,
+    run: &str,
+    name: &str,
+    argv: &[String],
+) -> Result<(), String> {
+    d.log(run, format!("{name}: {}", join(argv)));
+    let out = m
+        .run_script(&format!("exec {} </dev/null 2>&1\n", join(argv)))
+        .await?;
+    for l in String::from_utf8_lossy(&out.stdout).lines() {
+        d.log(run, format!("{name}: {l}"));
+    }
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} failed (exit {})",
+            out.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or("signal".into())
+        ))
     }
 }
 
+/// One host session. Returns the repos that got a successful backup, for
+/// the maintenance that follows once the client is released.
 pub async fn session(
     d: Arc<Daemon>,
     cfg: Arc<Config>,
     host: Host,
     runs: Vec<(String, String)>,
-    cancel: watch::Receiver<bool>,
-) {
-    let mut stop = Stop {
-        cancel,
-        shutdown: d.shutdown_signal(),
-        cancel_open: true,
-        shutdown_open: true,
-    };
-    let target = Target {
-        user: host.ssh.user.clone(),
-        host: host.ssh.host.clone(),
-        port: host.ssh.port,
-        alias: hostkeys::host_alias(&host.name),
-    };
+    mut stop: Stop,
+) -> Vec<String> {
+    let target = target(&host);
     let first = runs[0].1.clone();
     d.log(
         &first,
@@ -145,86 +97,178 @@ pub async fn session(
                 d.log(run, &e);
                 d.finish(run, failed(e.clone()));
             }
-            return;
+            return Vec::new();
         }
         Err(r) => {
             for (_, run) in &runs {
                 d.finish(run, stopped(r));
             }
-            return;
+            return Vec::new();
         }
     };
 
-    for (repo_name, run) in &runs {
-        if let Some(r) = stop.now() {
-            d.finish(run, stopped(r));
-            continue;
+    let mut succeeded = Vec::new();
+    let pre = if host.pre_hook.is_empty() {
+        Ok(())
+    } else {
+        match stop
+            .or_stop(hook(&d, &master, &first, "pre_hook", &host.pre_hook))
+            .await
+        {
+            Ok(r) => r,
+            Err(r) => Err(r.text().to_string()),
         }
-        d.mark_running(run);
-        let Some(repo) = cfg.repos.get(repo_name) else {
-            d.finish(run, failed(format!("no repo {repo_name}")));
-            continue;
-        };
-        let result = create(&d, &master, &host, repo, run, &mut stop).await;
-        d.finish(run, result);
+    };
+    if let Err(e) = pre {
+        for (_, run) in &runs {
+            d.finish(run, failed(format!("{e}; no backup this session")));
+        }
+    } else {
+        for (repo_name, run) in &runs {
+            if let Some(r) = stop.now() {
+                d.finish(run, stopped(r));
+                continue;
+            }
+            let Some(repo) = cfg.repos.get(repo_name) else {
+                d.finish(run, failed(format!("no repo {repo_name}")));
+                continue;
+            };
+            let result = locked_create(&d, &master, &host, repo, run, &mut stop).await;
+            if result.status.is_success() {
+                succeeded.push(repo_name.clone());
+            }
+            d.finish(run, result);
+        }
+        if !host.post_hook.is_empty() {
+            let last = &runs[runs.len() - 1].1;
+            let r = tokio::time::timeout(
+                Duration::from_secs(300),
+                hook(&d, &master, last, "post_hook", &host.post_hook),
+            )
+            .await;
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(host = %host.name, "{e}"),
+                Err(_) => tracing::warn!(host = %host.name, "post_hook timed out"),
+            }
+        }
     }
     master.close().await;
+    succeeded
+}
+
+/// One target: wait for the repo, create, then (still holding the repo)
+/// compare the repo's archive list with the index.
+async fn locked_create(
+    d: &Arc<Daemon>,
+    m: &Master,
+    host: &Host,
+    repo: &Repo,
+    run: &str,
+    stop: &mut Stop,
+) -> Finished {
+    let what = format!("create {run} from {}", host.name);
+    let _guard = match d.locks.try_acquire(&repo.name, &what) {
+        Ok(g) => g,
+        Err(holder) => {
+            d.log(
+                run,
+                format!("waiting for repo {} (busy: {holder})", repo.name),
+            );
+            match stop.or_stop(d.locks.acquire(&repo.name, &what)).await {
+                Ok(g) => g,
+                Err(r) => return stopped(r),
+            }
+        }
+    };
+    d.mark_running(run);
+    let mut undo = Undo::default();
+    let result = create_steps(d, m, host, repo, run, stop, &mut undo).await;
+    let touched = undo.forward.is_some();
+    teardown(d, m, run, undo).await;
+
+    // The tamper check (PLAN.md "Split-brain operations"): did anything
+    // disappear while the client had the repo?
+    if touched
+        && stop.now().is_none()
+        && let Ok(b) = borg::backend(repo)
+    {
+        match maint::reconcile(d, repo, b.as_ref(), Some(&what), run, stop).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => d.log(run, format!("tamper check: {e}")),
+            Err(_) => d.log(run, "tamper check skipped: stopping"),
+        }
+        if let Some(a) = &result.archive {
+            let info = ArchiveInfo {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                stats: Some(ArchiveSizes {
+                    nfiles: a.nfiles,
+                    original_size: a.original_size,
+                    compressed_size: a.compressed_size,
+                    deduplicated_size: a.deduplicated_size,
+                }),
+                ..Default::default()
+            };
+            // Only fill in stats for an archive the list already showed.
+            if d.db
+                .archives(&repo.name)
+                .is_ok_and(|v| v.iter().any(|x| x.id == a.id))
+            {
+                let _ = d.db.apply_archives(&repo.name, &[info], &[]);
+            }
+        }
+    }
+    result
 }
 
 /// What teardown has to undo. Filled in as each step succeeds.
 #[derive(Default)]
-struct Undo {
-    dir: Option<String>,
-    forward: Option<(String, std::path::PathBuf)>,
-    listener: Option<Listener>,
+pub struct Undo {
+    pub dir: Option<String>,
+    pub forward: Option<(String, std::path::PathBuf)>,
+    pub listener: Option<Listener>,
 }
 
-async fn create(
+/// What a job's bootstrap needs once the tunnel is up.
+pub struct Tunnel {
+    pub dir: String,
+    pub relay: crate::config::Relay,
+    pub url: String,
+    pub preflight: bootstrap::Preflight,
+}
+
+/// Steps 2–4 for one job: preflight, the listener and the forward. Each
+/// piece is recorded in `undo` as soon as it exists.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_tunnel(
     d: &Arc<Daemon>,
     m: &Master,
     host: &Host,
+    borg_command: &[String],
     repo: &Repo,
-    run: &str,
-    stop: &mut Stop,
-) -> Finished {
-    let mut undo = Undo::default();
-    let result = create_steps(d, m, host, repo, run, stop, &mut undo).await;
-    teardown(d, m, run, undo).await;
-    result
-}
-
-async fn create_steps(
-    d: &Arc<Daemon>,
-    m: &Master,
-    host: &Host,
-    repo: &Repo,
+    backend: &dyn borg::BorgBackend,
     run: &str,
     stop: &mut Stop,
     undo: &mut Undo,
-) -> Finished {
-    let backend = match borg::backend(repo) {
-        Ok(b) => b,
-        Err(e) => return failed(e),
-    };
-    let passphrase = match secrets::passphrase(&repo.name) {
-        Ok(p) => p,
-        Err(e) => return failed(e),
-    };
-    if !host.pre_hook.is_empty() || !host.post_hook.is_empty() {
-        d.log(
-            run,
-            "warning: pre_hook/post_hook are not run yet (planned for M5)",
-        );
+) -> Result<Tunnel, Finished> {
+    match stop
+        .or_stop(maint::check_remote_version(repo, backend))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(failed(e)),
+        Err(r) => return Err(stopped(r)),
     }
 
     // 2. Preflight.
     let out = match stop
-        .or_stop(m.run_script(&bootstrap::preflight_script(&host.borg_command)))
+        .or_stop(m.run_script(&bootstrap::preflight_script(borg_command)))
         .await
     {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return failed(e),
-        Err(r) => return stopped(r),
+        Ok(Err(e)) => return Err(failed(e)),
+        Err(r) => return Err(stopped(r)),
     };
     let p = bootstrap::parse_preflight(&String::from_utf8_lossy(&out.stdout));
     undo.dir = p.dir.clone();
@@ -236,80 +280,85 @@ async fn create_steps(
         ),
     );
     let Some(dir) = p.dir.clone() else {
-        return failed(format!(
+        return Err(failed(format!(
             "preflight on {} failed: {}",
             host.ssh.host,
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     };
     if let Err(e) = backend.check_version(&p.borg_version) {
-        return failed(format!("{}: {e}", host.name));
+        return Err(failed(format!("{}: {e}", host.name)));
     }
-    let relay = match bootstrap::choose_relay(host.relay, &p.relays) {
-        Ok(r) => r,
-        Err(e) => return failed(e),
-    };
+    let relay = bootstrap::choose_relay(host.relay, &p.relays).map_err(failed)?;
 
     // 3. Listener.
     let sock = paths::runtime_dir().join(format!("job-{run}.sock"));
-    let argv = tunnel::serve_argv(repo, backend.as_ref());
+    let argv = tunnel::serve_argv(repo, backend);
     let dd = d.clone();
     let runid = run.to_string();
     let log: LogFn = Arc::new(move |l| dd.log(&runid, l));
     match Listener::start(sock.clone(), argv, log) {
         Ok(l) => undo.listener = Some(l),
-        Err(e) => return failed(format!("listener {}: {e}", sock.display())),
+        Err(e) => return Err(failed(format!("listener {}: {e}", sock.display()))),
     }
 
     // 4. Forward.
     let remote_sock = format!("{dir}/s.sock");
-    if let Err(e) = m.forward(&remote_sock, &sock).await {
-        return failed(e);
-    }
+    m.forward(&remote_sock, &sock).await.map_err(failed)?;
     undo.forward = Some((remote_sock, sock));
 
-    // 5. Bootstrap + create.
-    let mut argv = host.borg_command.clone();
-    argv.extend(backend.create_args(&CreateSpec {
-        host: &host.name,
-        sources: &host.sources,
-        exclude: &host.exclude,
-        compression: &repo.compression,
-    }));
-    let url = backend.client_repo_url(&repo.serve_path());
-    let env = backend.non_interactive_env();
-    let script = bootstrap::job_script(&bootstrap::Job {
-        dir: &dir,
+    Ok(Tunnel {
+        dir,
         relay,
-        passphrase_env: backend.passphrase_env(),
-        passphrase: &passphrase,
-        repo_url: &url,
-        env: &env,
-        argv: &argv,
-    });
-    drop(passphrase);
-    d.log(run, format!("borg create -> {} ({})", repo.name, url));
+        url: backend.client_repo_url(&repo.serve_path()),
+        preflight: p,
+    })
+}
 
-    let mut child = match m
+/// A bootstrap running on the client: borg's pid (for signals), and the
+/// tasks collecting its stdout and logging its stderr.
+pub struct JobProc {
+    pub child: tokio::process::Child,
+    pub pid: Arc<Mutex<Option<u32>>>,
+    stdout: tokio::task::JoinHandle<String>,
+    stderr: tokio::task::JoinHandle<Option<String>>,
+}
+
+impl JobProc {
+    /// Wait for the end; returns (exit code, stdout, last error line).
+    pub async fn finish(mut self) -> (Option<i32>, String, Option<String>) {
+        let code = self.child.wait().await.ok().and_then(|s| s.code());
+        (
+            code,
+            self.stdout.await.unwrap_or_default(),
+            self.stderr.await.unwrap_or_default(),
+        )
+    }
+}
+
+/// Step 5: run the bootstrap script over the master.
+pub async fn spawn_job(
+    d: &Arc<Daemon>,
+    m: &Master,
+    run: &str,
+    repo: &Repo,
+    script: String,
+) -> Result<JobProc, Finished> {
+    let mut child = m
         .shell()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return failed(format!("cannot run ssh: {e}")),
-    };
+        .map_err(|e| failed(format!("cannot run ssh: {e}")))?;
     let mut stdin = child.stdin.take().expect("piped");
     let write = stdin.write_all(script.as_bytes()).await;
     drop(stdin);
     drop(script);
-    if let Err(e) = write {
-        return failed(format!("sending the bootstrap: {e}"));
-    }
+    write.map_err(|e| failed(format!("sending the bootstrap: {e}")))?;
 
     let pid: Arc<Mutex<Option<u32>>> = Arc::default();
-    let stdout_task = {
+    let stdout = {
         let pid = pid.clone();
         let out = child.stdout.take().expect("piped");
         tokio::spawn(async move {
@@ -326,11 +375,11 @@ async fn create_steps(
             rest
         })
     };
-    let stderr_task = {
+    let stderr = {
         let dd = d.clone();
         let runid = run.to_string();
         let err = child.stderr.take().expect("piped");
-        let b = borg::backend(repo).expect("checked above");
+        let b = borg::backend(repo).map_err(failed)?;
         tokio::spawn(async move {
             let mut last_error = None;
             let mut lines = BufReader::new(err).lines();
@@ -349,44 +398,106 @@ async fn create_steps(
             last_error
         })
     };
+    Ok(JobProc {
+        child,
+        pid,
+        stdout,
+        stderr,
+    })
+}
 
-    let waited = tokio::select! {
-        s = child.wait() => Ok(s),
-        r = stop.stopped() => Err(r),
+/// Ask the client's borg to stop: SIGINT to its process group, so
+/// wrappers like sudo or systemd-inhibit pass it on. It gets STOP_GRACE to
+/// checkpoint (create) or unmount (mount) before the session is closed.
+pub async fn interrupt(d: &Arc<Daemon>, m: &Master, run: &str, job: &mut JobProc, why: &str) {
+    let p = *job.pid.lock().expect("lock");
+    d.log(run, format!("{why}: sending SIGINT to borg on the client"));
+    if let Some(p) = p {
+        let _ = tokio::time::timeout(
+            TEARDOWN_STEP,
+            m.run_script(&format!(
+                "kill -INT -- -{p} 2>/dev/null || kill -INT {p} 2>/dev/null\n"
+            )),
+        )
+        .await;
+    }
+    if tokio::time::timeout(STOP_GRACE, job.child.wait())
+        .await
+        .is_err()
+    {
+        d.log(run, "borg did not stop in time; closing the session");
+        let _ = job.child.kill().await;
+    }
+}
+
+async fn create_steps(
+    d: &Arc<Daemon>,
+    m: &Master,
+    host: &Host,
+    repo: &Repo,
+    run: &str,
+    stop: &mut Stop,
+    undo: &mut Undo,
+) -> Finished {
+    let backend = match borg::backend(repo) {
+        Ok(b) => b,
+        Err(e) => return failed(e),
     };
-    let reason = match waited {
-        Ok(_) => None,
-        Err(r) => {
-            // Ask borg to stop (its process group, so wrappers like sudo or
-            // systemd-inhibit pass it on), give it time to checkpoint.
-            let p = *pid.lock().expect("lock");
-            d.log(
-                run,
-                format!("{}: sending SIGINT to borg on the client", r.text()),
-            );
-            if let Some(p) = p {
-                let _ = tokio::time::timeout(
-                    TEARDOWN_STEP,
-                    m.run_script(&format!(
-                        "kill -INT -- -{p} 2>/dev/null || kill -INT {p} 2>/dev/null\n"
-                    )),
-                )
-                .await;
-            }
-            if tokio::time::timeout(STOP_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                d.log(run, "borg did not stop in time; closing the session");
-                let _ = child.kill().await;
-            }
-            Some(r)
-        }
+    let t = match open_tunnel(
+        d,
+        m,
+        host,
+        &host.borg_command,
+        repo,
+        backend.as_ref(),
+        run,
+        stop,
+        undo,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(f) => return f,
     };
-    let status = child.wait().await.ok();
-    let stdout = stdout_task.await.unwrap_or_default();
-    let last_error = stderr_task.await.unwrap_or_default();
-    let code = status.and_then(|s| s.code());
+    let passphrase = match secrets::passphrase(&repo.name) {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
+
+    // 5. Bootstrap + create.
+    let mut argv = host.borg_command.clone();
+    argv.extend(backend.create_args(&CreateSpec {
+        host: &host.name,
+        sources: &host.sources,
+        exclude: &host.exclude,
+        compression: &repo.compression,
+    }));
+    let env = backend.non_interactive_env();
+    let script = bootstrap::job_script(&bootstrap::Job {
+        dir: &t.dir,
+        relay: t.relay,
+        passphrase_env: backend.passphrase_env(),
+        passphrase: &passphrase,
+        repo_url: &t.url,
+        env: &env,
+        pre: &[],
+        argv: &argv,
+    });
+    drop(passphrase);
+    d.log(run, format!("borg create -> {} ({})", repo.name, t.url));
+
+    let mut job = match spawn_job(d, m, run, repo, script).await {
+        Ok(j) => j,
+        Err(f) => return f,
+    };
+    let reason = tokio::select! {
+        _ = job.child.wait() => None,
+        r = stop.stopped() => Some(r),
+    };
+    if let Some(r) = reason {
+        interrupt(d, m, run, &mut job, r.text()).await;
+    }
+    let (code, stdout, last_error) = job.finish().await;
     let archive = backend.parse_create_stats(&stdout);
 
     if let Some(r) = reason {
@@ -409,9 +520,20 @@ async fn create_steps(
     let status = backend.outcome(code);
     let error = match status {
         RunStatus::Failed => Some(format!(
-            "borg create failed (exit {}){}",
+            "borg create failed (exit {}){}{}",
             code.unwrap_or(-1),
-            last_error.map(|e| format!(": {e}")).unwrap_or_default()
+            last_error
+                .as_ref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default(),
+            if last_error
+                .as_deref()
+                .is_some_and(|e| backend.is_missing_repo_error(e))
+            {
+                format!(" (create it with `borg-cube msg init {}`)", repo.name)
+            } else {
+                String::new()
+            }
         )),
         RunStatus::Interrupted => Some(format!("borg was killed (exit {})", code.unwrap_or(-1))),
         _ => None,
@@ -434,7 +556,7 @@ async fn create_steps(
 }
 
 /// Step 6: undo whatever was set up, in reverse. Runs on every exit path.
-async fn teardown(d: &Arc<Daemon>, m: &Master, run: &str, undo: Undo) {
+pub async fn teardown(d: &Arc<Daemon>, m: &Master, run: &str, undo: Undo) {
     if let Some((remote, local)) = &undo.forward
         && let Err(e) = tokio::time::timeout(TEARDOWN_STEP, m.cancel_forward(remote, local))
             .await

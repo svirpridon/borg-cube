@@ -403,6 +403,21 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_CHECK_SCHEDULE.into()),
         };
+        let retention = r.retention.or(d.retention).unwrap_or_default();
+        if retention
+            == (Retention {
+                hourly: 0,
+                daily: 0,
+                weekly: 0,
+                monthly: 0,
+                yearly: 0,
+            })
+        {
+            err.add(
+                format!("{key}.retention"),
+                "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly",
+            );
+        }
         repos.insert(
             name.clone(),
             Repo {
@@ -411,7 +426,7 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
                 borg_version,
                 append_only: r.append_only.or(d.append_only).unwrap_or(true),
                 compression,
-                retention: r.retention.or(d.retention).unwrap_or_default(),
+                retention,
                 check_schedule,
             },
         );
@@ -515,13 +530,21 @@ fn resolve(raw: RawConfig) -> Result<Config, ConfigError> {
         {
             err.add(format!("{key}.mount_point"), "must be an absolute path");
         }
-        if let Some(w) = &h.wake_on_lan
-            && !is_mac(&w.mac)
-        {
-            err.add(
-                format!("{key}.wake_on_lan.mac"),
-                "must look like aa:bb:cc:dd:ee:ff",
-            );
+        if let Some(w) = &h.wake_on_lan {
+            if !is_mac(&w.mac) {
+                err.add(
+                    format!("{key}.wake_on_lan.mac"),
+                    "must look like aa:bb:cc:dd:ee:ff",
+                );
+            }
+            let ok = w.broadcast.parse::<std::net::IpAddr>().is_ok()
+                || w.broadcast.parse::<std::net::SocketAddr>().is_ok();
+            if !ok {
+                err.add(
+                    format!("{key}.wake_on_lan.broadcast"),
+                    "must be an IP address (e.g. 192.168.1.255), optionally with :port",
+                );
+            }
         }
 
         hosts.insert(
@@ -608,6 +631,9 @@ fn check_origin(err: &mut Errors, origin: &str) {
 }
 
 fn check_cron(err: &mut Errors, key: impl fmt::Display, expr: &str) {
+    if expr == crate::sched::MANUAL {
+        return;
+    }
     if expr.split_whitespace().count() != 5 {
         err.add(
             key,
@@ -813,6 +839,16 @@ exclude = ["/home/*/Downloads"]
         );
         assert_eq!(c.hosts["laptop"].borg_command, vec!["nice", "borg"]);
         assert_eq!(c.hosts["laptop"].schedule, "0 */6 * * *");
+    }
+
+    #[test]
+    fn retention_must_keep_something() {
+        let e = parse(
+            "[web]\norigin = \"https://b.example.com\"\n[repos.r]\nretention = { daily = 0 }\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("repos.r.retention: keeps nothing"), "{e}");
     }
 
     #[test]

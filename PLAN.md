@@ -412,14 +412,14 @@ applies, and a host's list is added to it.
 
 | Where | Key | Default |
 |---|---|---|
-| host | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines") |
+| host | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines"); `"manual"` = only `msg run` |
 | host | `probe_every` | `"15m"` |
 | host | `borg_command` | `["borg"]` |
 | host | `mount_command` | same as `borg_command` |
 | host | `relay` | `"auto"` (`socat`, `python3`, `nc`) |
 | host | `mount_point` | `<home of ssh.user>/borg-cube` |
 | host | `mount_max` | `"4h"` |
-| host | `exclude`, `pre_hook`, `post_hook` | `[]` |
+| host | `exclude`, `pre_hook`, `post_hook` | `[]` (hooks: an argv run on the client before / after the session's creates) |
 | host | `ssh.port` | `22` |
 | host | `wake_on_lan` | none (`{ mac, broadcast }`) |
 | repo | `borg_version` | `1` |
@@ -443,7 +443,9 @@ Strict (`#[serde(deny_unknown_fields)]`):
   public key line, or a list of them); a missing one is an error that
   suggests `borg-cube keyscan <hostname>`;
 - cron expressions and durations parse;
-- repo names match `[a-z0-9-]+`, because they name secrets and directories.
+- repo names match `[a-z0-9-]+`, because they name secrets and directories;
+- a retention keeps something (not all zeros);
+- `wake_on_lan.broadcast` is an IP address, optionally with `:port`.
 
 At startup the daemon also checks that every secret it needs exists: one
 passphrase per repo, and the SSH key. For a missing one it prints the
@@ -724,13 +726,17 @@ reload` or SIGHUP also reloads it.
   - passkeys: `webauthn-rs`
   - randomness: `getrandom` (setup token, session IDs)
 
-  Keep this list short; justify any addition. In use after M1: tokio,
+  Keep this list short; justify any addition. In use after M5: tokio,
   serde, serde_json, toml (1.x), clap, tracing, tracing-subscriber,
-  humantime, croner (5.x). The rest arrive with the milestone that needs
-  them; `nix` may not be needed at all (signals to client processes go
-  through ssh, and tokio handles local children).
+  humantime, croner (5.x), chrono (croner's time type, already in the
+  tree; `Local` follows `TZ`), rusqlite (`bundled`, `fallible_uint`),
+  libc (kill(2) with SIGTERM to a server-side borg's process group;
+  already in the tree via tokio). `nix` is not needed: libc covers the one
+  call.
 - **Build:** static musl binary (`x86_64-unknown-linux-musl` and
-  `aarch64-unknown-linux-musl`).
+  `aarch64-unknown-linux-musl`), built in `rust:alpine`: the bundled SQLite
+  needs a musl C compiler, which Alpine's gcc is. The integration tests
+  build the same way, so no cross toolchain is needed on the host.
 - **Config:** TOML (see above).
 
 ## Container
@@ -878,6 +884,7 @@ src/
   bootstrap.rs       client-side `sh -s` script builder (secret-safe)
   runner.rs          one host session: its due creates, guaranteed teardown
   mount.rs           client mount jobs: start, extend, unmount, timeout
+  job.rs             what every job shares: stop (cancel/shutdown), result
   maint.rs           prune / compact / check, local or remote
   locks.rs           per-repo async mutex
   index.rs           archive list → SQLite, reconcile
@@ -919,16 +926,97 @@ building it:
 - `borg_version = 2` passes validation, but a job for it fails with
   "not supported yet (M9)".
 
+M2–M5 are done (2026-11-30): `tests/integration/m2.sh` checks init (local
+and remote), the scheduler backing up a never-backed-up host without
+`msg run`, pre/post hooks, prune to the retention after each session, the
+index matching both repos after create, prune, unfreeze and reindex, an
+evil client deleting archives through its tunnel (both repos freeze;
+prune, compact and check are refused; the archive stays in the index),
+unfreeze, a check waiting for a create of the same repo, break-lock,
+remote check and reindex, a stopped offsite not affecting the local
+target, the health check failing when the scheduler stalls, and SIGKILL
+mid-create followed by a restart (run marked interrupted, history kept,
+stale lock cleared, next backup works). Notes from building them:
+- **The tamper check runs right after each create**, while the session
+  still holds the repo, so a vanished archive is blamed on the right
+  client job and no other job can slip in between. It is a server-side
+  `borg list`, so it costs the client only the few seconds it takes.
+  Prune and compact still run after the session, and each starts with
+  another tamper check.
+- After a create that was cancelled or interrupted the tamper check is
+  skipped (the job is stopping); the next job on that repo runs it.
+- **Stale locks after a hard kill:** at startup the daemon runs
+  `borg break-lock` on every local repo that has a lock, because nothing of
+  borg-cube's can be using one then. That makes the pid-reuse question
+  moot for local repos. Remote repos keep `--lock-wait` + `msg
+  break-lock`.
+- Checkpoint archives (`.checkpoint`, `.checkpoint.N`) never enter the
+  index; borg removes them itself.
+- A repo job's run has an empty `host` unless it is the prune that follows
+  one host's session. Run kinds: create, mount, init, prune (includes
+  compact and an index update), compact, check, reindex, unfreeze,
+  break-lock.
+- `unfreeze` accepts the repo as it is: the index drops what vanished. If
+  the archives were restored by rolling back borg's transaction log
+  first, they are simply still there.
+- `reindex` is refused while the repo is frozen, because it would erase
+  the evidence.
+- The server's borg keeps its cache and security dir in
+  `/var/lib/borg-cube/borg` (`BORG_BASE_DIR`), so they survive restarts.
+- Hooks: `pre_hook` runs over the master before the session's creates; if
+  it fails, no target runs (each is marked failed). `post_hook` runs after
+  them; its failure is only logged.
+- A failed target is retried after `probe_every`, not on the next tick.
+- `schedule = "manual"` means never due; the host is backed up only by
+  `msg run`. The integration tests use it to keep the scheduler out of
+  their way.
+- Live reload (planned for M6) came early, since it was a few lines: the
+  daemon checks the file's mtime every 2 s.
+- The health check's test hook: SIGUSR1 stalls the scheduler, SIGUSR2
+  resumes it.
+- Status shows per target: due, next fire, last attempt and error; per
+  host: unreachable and next probe; per repo: location, archive count,
+  frozen, busy (what holds the lock), last check.
+
+M7 is done (2026-11-30): `tests/integration/m7.sh` backs up and mounts in
+all three login modes (plain user, root, user + sudo), reads files at the
+client path, and checks that unmount, `mount_max`, a dropped link (the
+server's ssh killed) and daemon shutdown each leave no mount, dir, borg,
+relay or socket behind, and that a create waits while the repo is
+mounted. Notes from building it:
+- Each mount has its own master connection (`ctl-<host>-mount-<repo>`),
+  so a mount doesn't block backups of the host's other repos.
+- `msg mount` returns once `/proc/mounts` on the client shows the mount
+  (or after 90 s, still "mounting" if it waits for the repo).
+- Unmount, expiry, cancel and shutdown all send SIGINT to borg's process
+  group; `borg mount --foreground` unmounts and exits on it. If it is
+  still mounted after that, `fusermount -u -z`.
+- **A dropped link doesn't end `borg mount` by itself** (it has no
+  terminal, so no SIGHUP): the daemon reconnects with a fresh master, stops
+  borg by its mount point, unmounts and removes the dirs. If the client is
+  unreachable then, the next mount's sweep removes a stale mount.
+- **borg 1.4's `mount` holds no borg repo lock** (checked in the test), so
+  the daemon's per-repo mutex is what keeps creates and maintenance out.
+- Through sudo the mount belongs to root and gets `-o allow_other`, but
+  borg mounts with `default_permissions`, so the login user still only
+  reads what file permissions allow; root on the client reads everything.
+  `user_allow_other` in `/etc/fuse.conf` is not needed in any mode.
+- The mount point's parent (`<home>/borg-cube`) is made 0700, so other
+  local users can't reach the mount.
+- The tamper check runs after a mount, as after a create.
+- `msg extend` adds time to the current expiry (`--for`, default
+  `mount_max`).
+
 | # | Deliverable | Done when |
 |---|---|---|
 | M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
 | M1 ✅ | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
-| M2 | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
-| M3 | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
-| M4 | Archive list in SQLite + reconcile; `archives`, `reindex` | The archive rows match the repo after create and prune, for local and remote repos |
-| M5 | Daemon scheduler: per-target cron due-ness, probe, WoL, retries, `target_state` | A sleeping host gets backed up within one probe interval of waking |
+| M2 ✅ | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
+| M3 ✅ | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
+| M4 ✅ | Archive list in SQLite + reconcile; `archives`, `reindex` | The archive rows match the repo after create and prune, for local and remote repos |
+| M5 ✅ | Daemon scheduler: per-target cron due-ness, probe, WoL, retries, `target_state` | A sleeping host gets backed up within one probe interval of waking |
 | M6 | Web UI on top of `event-stream` and the same requests, passkey auth, setup mode, config live reload, `msg setup-url` | Every UI action goes through the same control API as its CLI command; first start under podman → token in the log → passkey registered → login works |
-| M7 | Client mounts: `mount.rs`, `msg mount` / `unmount` / `extend` / `mounts`, UI buttons, `mount_max`, preflight FUSE checks, stale-mount sweep | Mount from the UI shows the archive on the client in all three login modes; unmount, timeout, a dropped link and daemon shutdown each leave no mount, socket or dir behind; a create waits while the repo is mounted |
+| M7 ✅ | Client mounts: `mount.rs`, `msg mount` / `unmount` / `extend` / `mounts`, UI buttons, `mount_max`, preflight FUSE checks, stale-mount sweep | Mount from the UI shows the archive on the client in all three login modes; unmount, timeout, a dropped link and daemon shutdown each leave no mount, socket or dir behind; a create waits while the repo is mounted |
 | M8 | Container (Dockerfile above, tini, healthcheck), `image.yml` publishing to GHCR (amd64 + arm64), Dependabot, compose and Quadlet examples (stop timeout, restart, health), install docs, client setup docs for all three login modes (authorized_keys options, sudoers, polkit, FUSE), rsync.net setup docs | A `v0.1.0` tag publishes a multi-arch image to `ghcr.io/<owner>/borg-cube`; a fresh install from the README using that image works; `podman stop` and a host reboot during a create and during a mount leave both ends clean; podman shows the container healthy; image size recorded |
 | M9 | `BorgBackend` V2 + `borg2` in the container; `borg_version = 2` repos; `migrate` subcommand wrapping `borg2 transfer` | The integration suite passes on both versions |
 | M10 (later) | Restore to client through the tunnel; notifications (webhook/ntfy); per-target schedules | — |
@@ -1042,5 +1130,13 @@ Made:
 26. The config reloads when the file is saved. An invalid config is
     rejected and the previous one keeps running, with the error shown in
     the log, the UI and `msg status`.
+
+27. `schedule = "manual"` for hosts backed up only on demand.
+28. The tamper check runs right after each create, under the same repo
+    lock; prune and compact still wait until the client is released.
+29. On startup, stale locks in local repos are broken (nothing else can be
+    using them), instead of relying on borg's pid check.
+30. The binary is built in `rust:alpine` (local tests, CI and the image), so
+    the bundled SQLite compiles against musl without a cross toolchain.
 
 Still open: none.

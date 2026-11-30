@@ -29,6 +29,14 @@ impl Target {
 
 /// Options every ssh borg-cube runs gets, before the destination.
 pub fn base_args(t: &Target) -> Vec<String> {
+    let mut a = base_args_without_port(t);
+    a.push("-p".into());
+    a.push(t.port.to_string());
+    a
+}
+
+/// For `BORG_RSH`, where borg adds `-p` from the repo URL itself.
+pub fn base_args_without_port(t: &Target) -> Vec<String> {
     let o = |s: &str| ["-o".to_string(), s.to_string()];
     let mut a = vec!["-F".to_string(), "/dev/null".into(), "-i".into()];
     a.push(paths::ssh_key().display().to_string());
@@ -48,8 +56,6 @@ pub fn base_args(t: &Target) -> Vec<String> {
     ] {
         a.extend(o(&opt));
     }
-    a.push("-p".into());
-    a.push(t.port.to_string());
     a
 }
 
@@ -83,6 +89,27 @@ pub fn explain(stderr: &str, t: &Target) -> String {
     }
     let last = s.lines().last().unwrap_or("ssh failed");
     format!("ssh to {}: {last}", t.host)
+}
+
+/// Is the machine up and does it accept the key? (`ssh … true`, with a
+/// short connect timeout; ssh uses the first value given for an option.)
+pub async fn probe(t: &Target) -> Result<(), String> {
+    let out = Command::new("ssh")
+        .args(["-o", "ConnectTimeout=5"])
+        .args(base_args(t))
+        .arg(t.destination())
+        .arg("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(30), out).await {
+        Ok(Ok(o)) if o.status.success() => Ok(()),
+        Ok(Ok(o)) => Err(explain(&String::from_utf8_lossy(&o.stderr), t)),
+        Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
+        Err(_) => Err(format!("ssh to {}: timed out", t.host)),
+    }
 }
 
 pub struct Master {

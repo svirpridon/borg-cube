@@ -19,6 +19,11 @@ echo "borg=$({borg} --version </dev/null 2>&1 | head -n 1)"
 for r in socat python3 nc; do
   command -v "$r" >/dev/null 2>&1 && echo "relay=$r"
 done
+echo "home=$HOME"
+[ -c /dev/fuse ] && echo "fuse=yes"
+for f in fusermount3 fusermount; do
+  command -v "$f" >/dev/null 2>&1 && echo "fusermount=$f" && break
+done
 find /tmp -maxdepth 1 -name 'borg-cube.*' -user "$(id -u)" -mmin +{STALE_MINUTES} -exec rm -rf {{}} + 2>/dev/null
 d=$(mktemp -d /tmp/borg-cube.XXXXXX) && echo "dir=$d"
 "#,
@@ -32,6 +37,11 @@ pub struct Preflight {
     pub borg_version: String,
     pub relays: Vec<String>,
     pub dir: Option<String>,
+    pub home: String,
+    /// /dev/fuse exists (mounts need it).
+    pub fuse: bool,
+    /// `fusermount3` or `fusermount`, if installed.
+    pub fusermount: Option<String>,
 }
 
 pub fn parse_preflight(stdout: &str) -> Preflight {
@@ -41,6 +51,9 @@ pub fn parse_preflight(stdout: &str) -> Preflight {
             Some(("uname", v)) => p.uname = v.into(),
             Some(("borg", v)) => p.borg_version = v.into(),
             Some(("relay", v)) => p.relays.push(v.into()),
+            Some(("home", v)) => p.home = v.into(),
+            Some(("fuse", "yes")) => p.fuse = true,
+            Some(("fusermount", v)) => p.fusermount = Some(v.into()),
             Some(("dir", v)) if v.starts_with("/tmp/borg-cube.") => p.dir = Some(v.into()),
             _ => {}
         }
@@ -108,6 +121,8 @@ pub struct Job<'a> {
     pub passphrase: &'a str,
     pub repo_url: &'a str,
     pub env: &'a [(&'a str, &'a str)],
+    /// Shell lines run before borg (built by borg-cube, already quoted).
+    pub pre: &'a [String],
     /// Full argv: `borg_command` followed by the borg arguments.
     pub argv: &'a [String],
 }
@@ -138,6 +153,10 @@ pub fn job_script(j: &Job) -> String {
     for (k, v) in j.env {
         s.push_str(&format!("export {k}={}\n", quote(v)));
     }
+    for l in j.pre {
+        s.push_str(l);
+        s.push('\n');
+    }
     s.push_str("echo \"borg-cube-pid $$\"\n");
     s.push_str(&format!("exec {} </dev/null\n", join(j.argv)));
     s
@@ -157,6 +176,7 @@ mod tests {
             passphrase: PASS,
             repo_url: "ssh://borg-cube/srv/borg/laptop",
             env: &[("BORG_RELOCATED_REPO_ACCESS_IS_OK", "no")],
+            pre: &[],
             argv,
         })
     }
@@ -207,6 +227,7 @@ mod tests {
             passphrase: PASS,
             repo_url: "ssh://borg-cube/./borg/laptop",
             env: &[],
+            pre: &["echo pre-ran".into()],
             argv: &argv,
         });
         let out = std::process::Command::new("sh")
@@ -221,7 +242,7 @@ mod tests {
             })
             .unwrap();
         let out = String::from_utf8(out.stdout).unwrap();
-        assert!(out.starts_with("borg-cube-pid "), "{out}");
+        assert!(out.starts_with("pre-ran\nborg-cube-pid "), "{out}");
         assert!(out.contains(&format!("pass={PASS}\n")), "{out}");
         assert!(out.contains("repo=ssh://borg-cube/./borg/laptop\n"));
         assert!(out.contains("args=create\n"));
@@ -233,8 +254,11 @@ mod tests {
     #[test]
     fn preflight_parsing() {
         let p = parse_preflight(
-            "uname=Linux x86_64\nborg=borg 1.4.3\nrelay=socat\nrelay=python3\ndir=/tmp/borg-cube.Ab12Cd\n",
+            "uname=Linux x86_64\nborg=borg 1.4.3\nrelay=socat\nrelay=python3\nhome=/home/me\nfuse=yes\nfusermount=fusermount3\ndir=/tmp/borg-cube.Ab12Cd\n",
         );
+        assert_eq!(p.home, "/home/me");
+        assert!(p.fuse);
+        assert_eq!(p.fusermount.as_deref(), Some("fusermount3"));
         assert_eq!(p.borg_version, "borg 1.4.3");
         assert_eq!(p.relays, vec!["socat", "python3"]);
         assert_eq!(p.dir.as_deref(), Some("/tmp/borg-cube.Ab12Cd"));
