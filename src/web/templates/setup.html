@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block page %}setup{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h2>Set up a passkey</h2>
+  <p>Registering a passkey here doesn't log you in. It gives you a snippet to
+  add to <code>/etc/borg-cube/config.toml</code>; the daemon reloads the config
+  when the file is saved, setup mode ends, and you can log in.</p>
+  <label>Name <input id="name" value="passkey" maxlength="40"></label>
+  <button id="register">Register a passkey</button>
+  <p id="status" class="err-text"></p>
+  <pre id="snippet" hidden></pre>
+</section>
+{% endblock %}

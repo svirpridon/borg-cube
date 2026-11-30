@@ -1,0 +1,54 @@
+# /etc/borg-cube/config.toml — a complete example. Everything not shown
+# here has a default (see PLAN.md "Optional keys and their defaults").
+# Check it with: podman exec borg-cube borg-cube validate --print
+
+# Applied to every host, in addition to the host's own `exclude`.
+# (Top-level keys must come before the first [table].)
+exclude = [
+  "/home/*/.cache",
+  "/var/cache",
+  "/var/tmp",
+  "*.tmp",
+]
+
+[web]
+origin = "https://backup.example.com"   # what the browser uses; sets the passkey RP ID
+
+# Paste [[web.passkeys]] entries here from the setup page (none = setup mode).
+
+# ---------------------------------------------------------------- repos
+# A repo is local (/srv/borg/<name>) unless it has `remote`. Each needs the
+# secret borg-cube-passphrase-<name>. Create it once: borg-cube msg init <name>
+
+[repos.laptop]
+
+[repos.laptop-offsite]
+remote = { user = "zh1234", host = "zh1234.rsync.net", path = "borg/laptop", borg_path = "borg14",
+           host_key = "ssh-ed25519 AAAAC3Nza…" }   # check against rsync.net's published fingerprints
+retention = { daily = 14, weekly = 8, monthly = 24 }
+
+[repos.desktop]
+
+# ---------------------------------------------------------------- hosts
+# host_key: run `borg-cube keyscan <hostname>` and check the fingerprint on
+# the machine (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub).
+
+[hosts.desktop]                            # plain user: only my own files
+repos        = ["desktop"]
+ssh          = { user = "me", host = "desktop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=borg-cube", "--why=backup", "borg"]
+sources      = ["/home/me"]
+
+[hosts.laptop]                             # user + sudo: everything, local + offsite
+repos        = ["laptop", "laptop-offsite"]   # run in this order
+ssh          = { user = "backup", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+schedule     = "0 */2 * * *"                  # becomes due every 2 hours
+wake_on_lan  = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }
+borg_command = [
+  "systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=borg-cube",
+  "--why=backup in progress", "--mode=block",
+  "sudo", "--preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO", "borg",
+]
+sources      = ["/home", "/etc"]
+exclude      = ["/home/*/Downloads"]          # added to the global list
+pre_hook     = ["sh", "-c", "pg_dumpall -U postgres > /var/backups/pg.sql"]

@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block page %}live{% endblock %}
+{% block main %}
+{% if s.shutting_down %}<p class="banner">The daemon is shutting down.</p>{% endif %}
+{% if s.config_error %}<div class="banner bad"><b>Config rejected</b> (the previous config is still running):<pre>{{ s.config_error }}</pre></div>{% endif %}
+{% for r in frozen %}
+<div class="banner bad">
+  <b>Repo {{ r.name }} is frozen</b> since {{ r.frozen.at|time }}: {{ r.frozen.reason }}
+  <p>No prune, compact or check runs until someone has looked. Borg's docs explain how to roll back an append-only repo's transactions.</p>
+  {{ m.btn("unfreeze", "Unfreeze " ~ r.name, back, repo=r.name, cls="danger") }}
+</div>
+{% endfor %}
+
+<h2>Hosts</h2>
+{% for h in s.hosts %}
+<section class="card">
+  <div class="row">
+    <h3>{{ h.name }}</h3>
+    {% if h.unreachable %}<span class="st bad" title="{{ h.unreachable }}">unreachable</span>{% endif %}
+    {% if h.next_probe %}<span class="muted">next probe {{ h.next_probe|until }}</span>{% endif %}
+    <span class="grow"></span>
+    {{ m.btn("run", "Back up now", back, host=h.name) }}
+  </div>
+  <table>
+    <tr><th>Repo</th><th>Last success</th><th>State</th><th></th></tr>
+    {% for t in h.targets %}
+    <tr>
+      <td><a href="/repos/{{ t.repo }}">{{ t.repo }}</a></td>
+      <td>{% if t.last_success %}{{ t.last_success|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
+      <td>
+        {% if t.running %}<a href="/runs/{{ t.running }}"><span class="st run">running</span></a>
+        {% elif t.due %}<span class="st warn">due</span>
+        {% elif t.next_due %}<span class="muted">next {{ t.next_due|until }}</span>{% endif %}
+        {% if t.last_error and (not t.last_success or t.last_attempt > t.last_success) %}<div class="err-text">{{ t.last_error }}</div>{% endif %}
+      </td>
+      <td class="actions">{{ m.btn("mount", "Mount on " ~ h.name, back, host=h.name, repo=t.repo) }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</section>
+{% endfor %}
+
+{% if s.mounts %}
+<h2>Mounts</h2>
+<table>
+  <tr><th>On</th><th>What</th><th>Client path</th><th>Time left</th><th></th></tr>
+  {% for mt in s.mounts %}
+  <tr>
+    <td>{{ mt.host }}</td>
+    <td>{{ mt.repo }}{% if mt.archive %}::{{ mt.archive }}{% endif %}</td>
+    <td>{% if mt.mounted %}<code>{{ mt.client_path }}</code>{% else %}<span class="st run">mounting…</span>{% endif %}</td>
+    <td>{{ mt.expires_at|until }}</td>
+    <td class="actions">
+      {{ m.btn("extend", "+1h", back, host=mt.host, repo=mt.repo, dur="1h") }}
+      {{ m.btn("unmount", "Unmount", back, host=mt.host, repo=mt.repo) }}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if s.running %}
+<h2>Running</h2>
+<table>
+  {% for r in s.running %}
+  <tr>
+    <td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td>
+    <td>{{ m.what(r) }}</td>
+    <td>{{ m.status(r.status) }}</td>
+    <td class="actions">{{ m.btn("cancel", "Cancel", back, run=r.id) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Repos</h2>
+<table>
+  <tr><th>Repo</th><th>Where</th><th>Archives</th><th>Check</th><th>Busy</th></tr>
+  {% for r in s.repos %}
+  <tr>
+    <td><a href="/repos/{{ r.name }}">{{ r.name }}</a>{% if r.frozen %} <span class="st bad">frozen</span>{% endif %}</td>
+    <td>{{ r.location }}{% if r.borg_version == 2 %} (borg 2){% endif %}</td>
+    <td>{{ r.archives }}</td>
+    <td>{% if r.last_check %}{% if r.last_check_ok %}<span class="st ok">ok</span>{% else %}<span class="st bad">failed</span>{% endif %} {{ r.last_check|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td>{% if r.busy %}<span class="muted">{{ r.busy }}</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">borg-cube {{ s.version }}</p>
+{% endblock %}

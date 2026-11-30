@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block page %}login{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h2>Log in</h2>
+  {% if setup_mode %}
+  <p>No passkey is configured yet. Open the setup link from the daemon's log
+  (or run <code>borg-cube msg setup-url</code>) to register one.</p>
+  {% else %}
+  <p>Use one of the passkeys in the config.</p>
+  <button id="login">Log in with a passkey</button>
+  <p id="status" class="err-text"></p>
+  {% endif %}
+</section>
+{% endblock %}

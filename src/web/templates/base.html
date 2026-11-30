@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}borg-cube{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body data-page="{% block page %}{% endblock %}"{% block bodyattrs %}{% endblock %}>
+<header>
+  <a class="brand" href="/">borg-cube</a>
+  {% if nav %}
+  <nav>
+    <a href="/">Dashboard</a>
+    <a href="/runs">Runs</a>
+    <a href="/passkeys/new">Passkeys</a>
+    <form method="post" action="/logout"><button class="link">Log out</button></form>
+  </nav>
+  {% endif %}
+</header>
+<main id="main">
+{% if msg %}<p class="flash ok">{{ msg }}</p>{% endif %}
+{% if err %}<p class="flash err">{{ err }}</p>{% endif %}
+{% block main %}{% endblock %}
+</main>
+</body>
+</html>

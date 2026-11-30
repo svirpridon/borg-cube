@@ -30,8 +30,22 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
 # kill(2) with SIGTERM/SIGINT for server-side borg; already in the tree via tokio
 libc = "0.2"
+# web UI: HTTP server, routing, forms, server-sent events (hyper underneath)
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
+futures-util = { version = "0.3", default-features = false }  # the SSE stream (already in the tree via axum)
+# HTML templates, embedded with include_str!
+minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "multi_template", "macros"] }
+# passkeys: ES256 and Ed25519 signature checks and SHA-256 (pure Rust, so the
+# static musl build needs no OpenSSL; see PLAN.md decision 31)
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+ed25519-dalek = "3"
+sha2 = "0.11"
+
 [profile.release]
 lto = "thin"
 strip = true
 codegen-units = 1
 
+[dev-dependencies]
+# drive the web router in tests without a socket (already in the tree via axum)
+tower = { version = "0.5", features = ["util"] }

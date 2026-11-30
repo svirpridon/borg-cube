@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block page %}run{% endblock %}
+{% block bodyattrs %} data-run="{{ r.id }}" data-lines="{{ lines|length }}"{% endblock %}
+{% block main %}
+<div class="row">
+  <h2>{{ m.what(r) }}</h2>
+  {{ m.status(r.status) }}
+  <span class="grow"></span>
+  {% if r.status == "Running" or r.status == "Queued" %}{{ m.btn("cancel", "Cancel", back, run=r.id, cls="danger") }}{% endif %}
+</div>
+<p class="muted">run {{ r.id }}, {{ r.kind }}, started {{ r.started|time }}{% if r.ended %}, ended {{ r.ended|time }}{% endif %}{% if r.exit_code is not none %}, exit {{ r.exit_code }}{% endif %}</p>
+{% if r.error %}<p class="err-text">{{ r.error }}</p>{% endif %}
+{% if r.archive %}<p>Archive <b>{{ r.archive.name }}</b>: {{ r.archive.nfiles }} files, {{ r.archive.original_size|bytes }} original, {{ r.archive.deduplicated_size|bytes }} new after deduplication.</p>{% endif %}
+<pre id="log">{% for l in lines %}{{ l }}
+{% endfor %}</pre>
+{% endblock %}

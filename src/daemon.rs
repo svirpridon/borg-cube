@@ -94,7 +94,7 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    fn new(cfg: Config, db: Db) -> Arc<Daemon> {
+    pub(crate) fn new(cfg: Config, db: Db) -> Arc<Daemon> {
         let seq = db.run_count().unwrap_or(0);
         Arc::new(Daemon {
             web: web::WebState::new(&cfg),
@@ -114,6 +114,12 @@ impl Daemon {
             sched_paused: AtomicBool::new(false),
             web_bound: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config(&self, cfg: Config) {
+        self.web.config_changed(&cfg);
+        *self.cfg.write().expect("lock") = Arc::new(cfg);
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -551,6 +557,24 @@ impl Daemon {
                 repo,
                 duration,
             } => mount::extend(self, &host, &repo, duration.as_deref()).map(Response::Mounted),
+            Request::Migrate { from, to } => {
+                let cfg = self.config();
+                let (Some(f), Some(t)) = (cfg.repos.get(&from), cfg.repos.get(&to)) else {
+                    return Err("both repos must be in the config".into());
+                };
+                if f.borg_version != 1 || t.borg_version != 2 {
+                    return Err(format!(
+                        "migrate copies a borg 1 repo into a borg 2 repo; {from} is borg {} and {to} is borg {}",
+                        f.borg_version, t.borg_version
+                    ));
+                }
+                if matches!(f.location, RepoLocation::Remote(_))
+                    && matches!(t.location, RepoLocation::Remote(_))
+                {
+                    return Err("at most one of the two repos can be remote".into());
+                }
+                self.repo_op(&to, Op::Migrate { from })
+            }
             Request::SetupUrl => self
                 .web
                 .setup_url(&self.config())

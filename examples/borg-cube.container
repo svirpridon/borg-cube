@@ -1,0 +1,41 @@
+# Quadlet unit: ~/.config/containers/systemd/borg-cube.container (rootless)
+# or /etc/containers/systemd/borg-cube.container. Then:
+#   systemctl --user daemon-reload && systemctl --user start borg-cube
+#
+# Create the secrets first (see README.md):
+#   podman secret create borg-cube-ssh-key ./id_ed25519
+#   podman secret create borg-cube-passphrase-laptop ./laptop.pass
+
+[Unit]
+Description=borg-cube backup server
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/svirpridon/borg-cube:latest
+ContainerName=borg-cube
+# Fixed, so borg can recognise its own locks after a crash.
+HostName=borg-cube
+PublishPort=127.0.0.1:8484:8484
+Environment=TZ=Europe/Berlin
+# A directory, not the file: editors save by rename, and live reload
+# needs to see the new file.
+Volume=%h/borg-cube/etc:/etc/borg-cube:ro,Z
+Volume=borg-cube-state:/var/lib/borg-cube
+Volume=%h/borg-cube/repos:/srv/borg:Z
+Tmpfs=/run/borg-cube:rw,mode=0700
+Secret=borg-cube-ssh-key
+Secret=borg-cube-passphrase-laptop
+Secret=borg-cube-passphrase-laptop-offsite
+Secret=borg-cube-passphrase-desktop
+HealthCmd=borg-cube msg health
+HealthOnFailure=kill
+# Give running backups time to checkpoint (the daemon caps itself at 45 s).
+PodmanArgs=--stop-timeout=60
+
+[Service]
+Restart=always
+TimeoutStopSec=70
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block page %}live{% endblock %}
+{% block main %}
+<h2>Runs</h2>
+<table>
+  <tr><th>Run</th><th>What</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr>
+  {% for r in runs %}
+  <tr>
+    <td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td>
+    <td>{{ m.what(r) }}</td>
+    <td>{{ m.status(r.status) }}</td>
+    <td>{{ r.started|time }}</td>
+    <td>{% if r.ended %}{{ (r.ended - r.started)|ago }}{% endif %}</td>
+    <td class="err-text">{% if r.error %}{{ r.error }}{% endif %}{% if r.archive %}<span class="muted">{{ r.archive.name }}: {{ r.archive.nfiles }} files</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

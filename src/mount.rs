@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::borg::{self, MountSpec};
+use crate::borg::{self, ArchiveRef, MountSpec};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, now};
-use crate::ipc::{Event, MountInfo, RunStatus};
+use crate::ipc::{ArchiveInfo, Event, MountInfo, RunStatus};
 use crate::job::{Finished, Reason, Stop};
 use crate::shell::quote;
 use crate::ssh::Master;
@@ -66,6 +66,37 @@ impl Mounts {
     }
 }
 
+/// An archive the user named: its full id, a unique id prefix (8+ hex
+/// digits), or its name (unique within the repo).
+fn resolve_archive(d: &Daemon, repo: &str, want: &str) -> Result<ArchiveInfo, String> {
+    let all = d.db.archives(repo)?;
+    if let Some(a) = all.iter().find(|a| a.id == want) {
+        return Ok(a.clone());
+    }
+    let pick = |m: Vec<&ArchiveInfo>, what: &str| match m.len() {
+        1 => Ok(Some(m[0].clone())),
+        0 => Ok(None),
+        n => Err(format!(
+            "{n} archives match {what} {want:?}; use the archive id"
+        )),
+    };
+    if let Some(a) = pick(all.iter().filter(|a| a.name == want).collect(), "the name")? {
+        return Ok(a);
+    }
+    if want.len() >= 8
+        && want.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(a) = pick(
+            all.iter().filter(|a| a.id.starts_with(want)).collect(),
+            "the id prefix",
+        )?
+    {
+        return Ok(a);
+    }
+    Err(format!(
+        "no archive {want:?} in {repo}'s index (see `borg-cube msg archives {repo}`)"
+    ))
+}
+
 fn parse_for(duration: Option<&str>, default: Duration) -> Result<Duration, String> {
     let d = match duration {
         Some(s) => humantime::parse_duration(s).map_err(|e| format!("--for {s:?}: {e}"))?,
@@ -100,6 +131,10 @@ pub async fn start(
     }
     let r = cfg.repos.get(repo).expect("validated").clone();
     let dur = parse_for(duration, h.mount_max)?;
+    let archive = match archive {
+        Some(a) => Some(resolve_archive(d, repo, &a)?),
+        None => None,
+    };
 
     let key = (host.to_string(), repo.to_string());
     let (phase_tx, mut phase_rx) = watch::channel(Phase::Starting);
@@ -121,7 +156,7 @@ pub async fn start(
                     run: String::new(),
                     host: host.into(),
                     repo: repo.into(),
-                    archive: archive.clone(),
+                    archive: archive.as_ref().map(|a| a.name.clone()),
                     client_path: None,
                     started: now(),
                     expires_at: *exp_rx.borrow(),
@@ -241,7 +276,7 @@ struct Job {
     d: Arc<Daemon>,
     host: Host,
     repo: Repo,
-    archive: Option<String>,
+    archive: Option<ArchiveInfo>,
     run: String,
     unmount: watch::Receiver<bool>,
     expires: watch::Receiver<u64>,
@@ -406,7 +441,10 @@ impl Job {
         };
         let mut argv = host.mount_command.clone();
         argv.extend(backend.mount_args(&MountSpec {
-            archive: self.archive.as_deref(),
+            archive: self.archive.as_ref().map(|a| ArchiveRef {
+                name: &a.name,
+                id: &a.id,
+            }),
             mount_point: &dir,
             options: &options,
         }));
@@ -436,7 +474,7 @@ impl Job {
                 self.repo.name,
                 self.archive
                     .as_ref()
-                    .map(|a| format!("::{a}"))
+                    .map(|a| format!("::{}", a.name))
                     .unwrap_or_default(),
                 host.name
             ),

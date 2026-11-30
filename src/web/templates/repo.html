@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block page %}live{% endblock %}
+{% block main %}
+<h2>{{ repo }}</h2>
+{% if status %}<p class="muted">{{ status.location }}, {{ status.archives }} archives{% if status.frozen %}, <span class="st bad">frozen</span>{% endif %}</p>{% endif %}
+<table>
+  <tr><th>Archive</th><th>Started</th><th>Files</th><th>Size</th><th>New data</th><th>Mount on</th></tr>
+  {% for a in archives %}
+  <tr>
+    <td>{{ a.name }}</td>
+    <td>{% if a.start %}{{ a.start[:19]|replace("T", " ") }}{% endif %}</td>
+    <td>{% if a.stats %}{{ a.stats.nfiles }}{% endif %}</td>
+    <td>{% if a.stats %}{{ a.stats.original_size|bytes }}{% endif %}</td>
+    <td>{% if a.stats %}{{ a.stats.deduplicated_size|bytes }}{% endif %}</td>
+    <td class="actions">{% for h in hosts %}{{ m.btn("mount", h, back, host=h, repo=repo, archive=a.name) }}{% endfor %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">No archives yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

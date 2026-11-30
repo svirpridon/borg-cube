@@ -1,0 +1,383 @@
+//! The web UI end to end through the real router, with a software
+//! authenticator instead of a browser (PLAN.md "Test strategy": auth).
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use tower::ServiceExt;
+
+use super::webauthn::{b64, soft::Authenticator};
+use super::*;
+use crate::config;
+use crate::daemon::Daemon;
+use crate::db::Db;
+
+const ORIGIN: &str = "https://backup.example.com";
+const RP: &str = "backup.example.com";
+
+fn cfg_text(extra: &str) -> String {
+    format!(
+        r#"
+[web]
+origin = "{ORIGIN}"
+{extra}
+[repos.laptop]
+[hosts.laptop]
+repos   = ["laptop"]
+ssh     = {{ user = "me", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }}
+sources = ["/home"]
+"#
+    )
+}
+
+fn daemon() -> Arc<Daemon> {
+    Daemon::new(config::parse(&cfg_text("")).unwrap(), Db::memory())
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: String,
+}
+
+async fn send(d: &Arc<Daemon>, req: Request<Body>) -> Resp {
+    let r = router(d.clone()).oneshot(req).await.unwrap();
+    let status = r.status();
+    let headers = r.headers().clone();
+    let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Resp {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&body).into(),
+    }
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::get(path);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn post_json(
+    path: &str,
+    origin: Option<&str>,
+    cookie: Option<&str>,
+    body: serde_json::Value,
+) -> Request<Body> {
+    let mut b = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+    if let Some(o) = origin {
+        b = b.header(header::ORIGIN, o);
+    }
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+fn post_form(path: &str, origin: &str, cookie: &str, form: &str) -> Request<Body> {
+    Request::post(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, origin)
+        .header(header::COOKIE, cookie)
+        .body(Body::from(form.to_string()))
+        .unwrap()
+}
+
+fn json(r: &Resp) -> serde_json::Value {
+    serde_json::from_str(&r.body).unwrap_or_else(|_| panic!("not JSON: {}", r.body))
+}
+
+fn token(d: &Daemon) -> String {
+    let url = d.web.setup_url(&d.config()).unwrap();
+    assert!(url.starts_with(&format!("{ORIGIN}/setup#")), "{url}");
+    url.split_once('#').unwrap().1.to_string()
+}
+
+/// Register through /setup and put the snippet into the config.
+async fn register(d: &Arc<Daemon>, auth: &Authenticator) -> String {
+    let t = token(d);
+    let r = send(
+        d,
+        post_json(
+            "/setup/options",
+            Some(ORIGIN),
+            None,
+            serde_json::json!({"token": t}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let o = json(&r);
+    assert_eq!(o["rpId"], RP);
+    let (cd, att) = auth.create(RP, ORIGIN, o["challenge"].as_str().unwrap());
+    let r = send(
+        d,
+        post_json(
+            "/setup/verify",
+            Some(ORIGIN),
+            None,
+            serde_json::json!({"token": t, "name": "yubikey <5c>", "clientDataJSON": b64(&cd), "attestationObject": b64(&att)}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let snippet = json(&r)["snippet"].as_str().unwrap().to_string();
+    assert!(
+        snippet.starts_with("[[web.passkeys]]\nname          = \"yubikey 5c\""),
+        "{snippet}"
+    );
+    assert!(snippet.contains(&b64(&auth.id)));
+    d.set_config(config::parse(&cfg_text(&snippet)).unwrap());
+    snippet
+}
+
+/// Log in; returns the session cookie ("bc_session=…").
+async fn login(d: &Arc<Daemon>, auth: &mut Authenticator) -> Result<String, String> {
+    let r = send(
+        d,
+        post_json("/login/options", Some(ORIGIN), None, serde_json::json!({})),
+    )
+    .await;
+    if r.status != StatusCode::OK {
+        return Err(r.body);
+    }
+    let o = json(&r);
+    let (cd, ad, sig) = auth.get(RP, ORIGIN, o["challenge"].as_str().unwrap());
+    let body = serde_json::json!({
+        "id": b64(&auth.id), "clientDataJSON": b64(&cd),
+        "authenticatorData": b64(&ad), "signature": b64(&sig),
+    });
+    let r = send(
+        d,
+        post_json("/login/verify", Some(ORIGIN), None, body.clone()),
+    )
+    .await;
+    if r.status != StatusCode::OK {
+        return Err(r.body);
+    }
+    // the same assertion again: the challenge is single-use
+    let again = send(d, post_json("/login/verify", Some(ORIGIN), None, body)).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    let c = r.headers[header::SET_COOKIE].to_str().unwrap().to_string();
+    assert!(
+        c.contains("HttpOnly") && c.contains("SameSite=Strict") && c.contains("Secure"),
+        "{c}"
+    );
+    Ok(c.split(';').next().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn setup_register_login_and_use() {
+    let d = daemon();
+    // setup mode: nothing but login and setup
+    let r = send(&d, get("/", None)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.headers[header::LOCATION], "/login");
+    let r = send(&d, get("/login", None)).await;
+    assert!(r.body.contains("No passkey is configured"));
+    assert_eq!(send(&d, get("/setup", None)).await.status, StatusCode::OK);
+    let r = send(&d, get("/static/app.js", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'")
+    );
+
+    // a wrong token, a missing Origin and a foreign Origin are refused
+    let r = send(
+        &d,
+        post_json(
+            "/setup/options",
+            Some(ORIGIN),
+            None,
+            serde_json::json!({"token": "nope"}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let t = token(&d);
+    let r = send(
+        &d,
+        post_json(
+            "/setup/options",
+            None,
+            None,
+            serde_json::json!({"token": t}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(
+        &d,
+        post_json(
+            "/setup/options",
+            Some("https://evil.example.com"),
+            None,
+            serde_json::json!({"token": t}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    let mut auth = Authenticator::new();
+    register(&d, &auth).await;
+
+    // setup mode is over
+    assert!(d.web.setup_url(&d.config()).is_err());
+    assert_eq!(
+        send(&d, get("/setup", None)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let r = send(
+        &d,
+        post_json(
+            "/setup/options",
+            Some(ORIGIN),
+            None,
+            serde_json::json!({"token": t}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "the old setup token must be dead"
+    );
+
+    // log in and use the UI
+    let cookie = login(&d, &mut auth).await.unwrap();
+    let r = send(&d, get("/", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("<h3>laptop</h3>"), "{}", r.body);
+    assert_eq!(
+        send(&d, get("/runs", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&d, get("/repos/laptop", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&d, get("/passkeys/new", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    let r = send(&d, get("/login", Some(&cookie))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::SEE_OTHER,
+        "logged in: /login goes home"
+    );
+
+    // an action goes through the daemon (here: an error it reports)
+    let r = send(
+        &d,
+        post_form("/action", ORIGIN, &cookie, "action=run&host=nosuch&back=/"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let loc = r.headers[header::LOCATION].to_str().unwrap();
+    assert!(loc.starts_with("/?err=no%20host"), "{loc}");
+    // …but not cross-origin, and not without a session
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            "https://evil.example.com",
+            &cookie,
+            "action=run&host=laptop",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            "bc_session=forged",
+            "action=run&host=laptop",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // an open redirect via `back` is not possible
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=bogus&back=//evil.example.com",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=unfreeze&repo=laptop&back=//evil.example.com",
+        ),
+    )
+    .await;
+    assert!(
+        r.headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/?")
+    );
+
+    // logout ends the session
+    let r = send(&d, post_form("/logout", ORIGIN, &cookie, "")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        send(&d, get("/", Some(&cookie))).await.status,
+        StatusCode::SEE_OTHER
+    );
+
+    // a passkey that isn't in the config can't log in
+    let mut stranger = Authenticator::new();
+    assert!(
+        login(&d, &mut stranger)
+            .await
+            .unwrap_err()
+            .contains("unknown passkey")
+    );
+}
+
+#[tokio::test]
+async fn setup_token_expires() {
+    let d = daemon();
+    let t = token(&d);
+    d.web.expire_setup();
+    let r = send(
+        &d,
+        post_json(
+            "/setup/options",
+            Some(ORIGIN),
+            None,
+            serde_json::json!({"token": t}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("msg setup-url"));
+    // `msg setup-url` then issues a fresh one
+    assert_ne!(token(&d), t);
+}
+
+#[test]
+fn rp_ids() {
+    assert_eq!(rp_id("https://backup.example.com"), "backup.example.com");
+    assert_eq!(rp_id("http://localhost:8484"), "localhost");
+    assert_eq!(rp_id("https://[::1]:8443/"), "::1");
+}
