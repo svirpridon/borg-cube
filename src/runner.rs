@@ -530,7 +530,16 @@ async fn create_steps(
                 .as_deref()
                 .is_some_and(|e| backend.is_missing_repo_error(e))
             {
-                format!(" (create it with `borg-cube msg init {}`)", repo.name)
+                match d.db.repo_state(&repo.name, crate::daemon::now()) {
+                    Ok(s) if s.exists_since.is_some() => {
+                        format!(" ({})", crate::maint::missing_known_repo(repo))
+                    }
+                    _ => format!(
+                        " (borg-cube creates new repos when the config loads: see that \
+                         init run's log, or run `borg-cube msg init {}`)",
+                        repo.name
+                    ),
+                }
             } else {
                 String::new()
             }

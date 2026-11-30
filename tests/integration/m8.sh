@@ -86,7 +86,7 @@ check "history kept" sh -c "podman exec bc-server borg-cube msg runs --json | gr
 check "healthy again" wait_for 60 sh -c "podman healthcheck run bc-server >/dev/null 2>&1"
 
 step "podman stop during a mount"
-out=$(msg mount laptop laptop --json)
+out=$(msg mount laptop --json)
 check "mounted" grep -q '"mounted":true' <<<"$out"
 podman stop -t 60 bc-server >/dev/null
 check "exit 0" test "$(podman inspect bc-server --format '{{.State.ExitCode}}')" = 0

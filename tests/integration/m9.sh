@@ -34,6 +34,7 @@ remote       = { user = "borg", host = "offsite", path = "/home/borg/repos/lapto
 retention    = { hourly = 1 }
 [repos.migrated]
 borg_version = 2
+migrate_from = "old"
 
 [hosts.old]
 repos    = ["old"]
@@ -117,27 +118,30 @@ for r in laptop2 off2; do check "$r: index matches the repo after reindex" index
 
 step "mount one borg 2 archive on the client (by id)"
 id=$(index_ids laptop2 | head -1)
-out=$(json mount laptop2 laptop2 "${id:0:12}")
+out=$(json mount laptop2 --repo laptop2 "${id:0:12}")
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
 check "mounted at $path" test -n "$path"
 check "files readable" sh -c "test \"\$(podman exec -u me bc-client sh -c 'cat $path/*/home/me/data/sub/hello.txt')\" = hello"
-check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop2 laptop2 >/dev/null'
+check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop2 --repo laptop2 >/dev/null'
 check "idle" wait_idle 60
 clean_both_ends "after the borg 2 mount"
 
 step "restore a borg 2 archive on the client (by id)"
-check "restore" sh -c "podman exec bc-server borg-cube msg restore laptop2 laptop2 ${id:0:12} /home/me/data/sub --to /home/me/r2 --wait >/dev/null"
+check "restore" sh -c "podman exec bc-server borg-cube msg restore laptop2 --repo laptop2 ${id:0:12} /home/me/data/sub --to /home/me/r2 --wait >/dev/null"
 check "restored files" sh -c "test \"\$(podman exec bc-client cat /home/me/r2/home/me/data/sub/hello.txt)\" = hello"
 check "idle" wait_idle 60
 
 step "migrate borg 1 → borg 2"
-check "migrate old → migrated" sh -c 'podman exec bc-server borg-cube msg migrate old migrated --wait >/dev/null'
+init_run=$(json runs --repo migrated | grep -o '"id":"[^"]*","host":"","repo":"migrated","kind":"init"' | cut -d'"' -f4 | head -1)
+check "migrated was created on start from old's key material ($init_run)" \
+  sh -c "podman exec bc-server borg-cube msg log $init_run | grep -q 'from old.s key material (migrate_from)'"
+check "migrate old → migrated" sh -c 'podman exec bc-server borg-cube msg migrate migrated --wait >/dev/null'
 n_old=$(json archives old | count '"id":')
 n_new=$(json archives migrated | count '"id":')
 check "every archive came over ($n_old → $n_new)" test "$n_old" = "$n_new" -a "$n_new" -ge 1
 check "the migrated index matches the repo" index_matches migrated
-check "running it again is a no-op" sh -c 'podman exec bc-server borg-cube msg migrate old migrated --wait >/dev/null'
+check "running it again is a no-op" sh -c 'podman exec bc-server borg-cube msg migrate migrated --wait >/dev/null'
 check "still the same archives" test "$(json archives migrated | count '"id":')" = "$n_new"
-if msg migrate laptop2 old --wait >/dev/null 2>&1; then bad "migrate 2 → 1 accepted"; else ok "migrate refuses the wrong direction"; fi
+check "a repo without migrate_from is refused" sh -c "podman exec bc-server borg-cube msg migrate laptop2 2>&1 | grep -q 'has no migrate_from'"
 
 finish M9

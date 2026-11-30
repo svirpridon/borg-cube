@@ -77,7 +77,7 @@ check "a forged cookie can't act" \
 check "a second login works (counter grows)" sh -c "podman exec bc-server webauthn.py /tmp/pk.json login $origin $origin | grep -q bc_session="
 wait_idle 60 || true
 check "server-sent events carried the run" x bc-server grep -q 'RunFinished' /tmp/events.txt
-rid=$(json runs | grep -o '"id":"[^"]*' | head -1 | cut -d'"' -f4)
+rid=$(json runs | grep -o '"id":"[^"]*","host":"laptop","repo":"[^"]*","kind":"create"' | head -1 | cut -d'"' -f4)
 for p in /runs "/runs/$rid" /repos/laptop /passkeys/new; do
   check "$p renders" test "$(web -H "cookie: $cookie" $origin$p)" = 200
 done

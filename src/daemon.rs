@@ -546,42 +546,52 @@ impl Daemon {
                 repo,
                 archive,
                 duration,
-            } => mount::start(self, &host, &repo, archive, duration.as_deref())
-                .await
-                .map(Response::Mounted),
-            Request::Unmount { host, repo } => mount::unmount(self, &host, &repo)
-                .await
-                .map(|_| Response::Handled),
+            } => {
+                let repo = self.host_repo(&host, repo)?;
+                mount::start(self, &host, &repo, archive, duration.as_deref())
+                    .await
+                    .map(Response::Mounted)
+            }
+            Request::Unmount { host, repo } => {
+                let repo = self.host_repo(&host, repo)?;
+                mount::unmount(self, &host, &repo)
+                    .await
+                    .map(|_| Response::Handled)
+            }
             Request::Extend {
                 host,
                 repo,
                 duration,
-            } => mount::extend(self, &host, &repo, duration.as_deref()).map(Response::Mounted),
+            } => {
+                let repo = self.host_repo(&host, repo)?;
+                mount::extend(self, &host, &repo, duration.as_deref()).map(Response::Mounted)
+            }
             Request::Restore {
                 host,
                 repo,
                 archive,
                 paths,
                 to,
-            } => crate::restore::start(self, &host, &repo, &archive, paths, to)
-                .map(|run| Response::Started { runs: vec![run] }),
-            Request::Migrate { from, to } => {
+            } => {
+                let repo = self.host_repo(&host, repo)?;
+                crate::restore::start(self, &host, &repo, &archive, paths, to)
+                    .map(|run| Response::Started { runs: vec![run] })
+            }
+            Request::Migrate { repo } => {
                 let cfg = self.config();
-                let (Some(f), Some(t)) = (cfg.repos.get(&from), cfg.repos.get(&to)) else {
-                    return Err("both repos must be in the config".into());
+                let Some(t) = cfg.repos.get(&repo) else {
+                    return Err(format!("no repo {repo:?} in the config"));
                 };
-                if f.borg_version != 1 || t.borg_version != 2 {
+                // The config validation checked the pair (borg 1 into
+                // borg 2, at most one remote).
+                let Some(from) = t.migrate_from.clone() else {
                     return Err(format!(
-                        "migrate copies a borg 1 repo into a borg 2 repo; {from} is borg {} and {to} is borg {}",
-                        f.borg_version, t.borg_version
+                        "repo {repo} has no migrate_from: add `migrate_from = \"<borg 1 repo>\"` \
+                         to [repos.{repo}] (before the repo is created, so it's made from that \
+                         repo's key material)"
                     ));
-                }
-                if matches!(f.location, RepoLocation::Remote(_))
-                    && matches!(t.location, RepoLocation::Remote(_))
-                {
-                    return Err("at most one of the two repos can be remote".into());
-                }
-                self.repo_op(&to, Op::Migrate { from })
+                };
+                self.repo_op(&repo, Op::Migrate { from })
             }
             Request::SetupUrl => self
                 .web
@@ -601,6 +611,23 @@ impl Daemon {
         let mut st = self.state.lock().expect("lock");
         let run = self.new_run(&mut st, host, repo, kind, Arc::new(tx))?;
         Ok((run.id, rx))
+    }
+
+    /// The repo a host command means: the one given, or the host's first
+    /// (its main one; usually the local repo).
+    fn host_repo(&self, host: &str, repo: Option<String>) -> Result<String, String> {
+        if let Some(r) = repo {
+            return Ok(r);
+        }
+        let cfg = self.config();
+        let h = cfg
+            .hosts
+            .get(host)
+            .ok_or_else(|| format!("no host {host:?} in the config"))?;
+        h.repos
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("{host} has no repos"))
     }
 
     fn hosts_using(&self, repo: &str) -> Vec<String> {
@@ -728,9 +755,50 @@ impl Daemon {
         Ok(ids)
     }
 
+    /// Create the repos borg-cube has never seen exist (new config
+    /// entries); an `init` adopts a repo that's already there. A repo that
+    /// existed before and is missing now is not created again (see
+    /// `maint::Op::AutoInit`).
+    pub fn auto_init(self: &Arc<Self>) {
+        let cfg = self.config();
+        let exists = |name: &str| match self.db.repo_state(name, now()) {
+            Ok(s) => Some(s.exists_since.is_some()),
+            Err(e) => {
+                warn!("{e}");
+                None
+            }
+        };
+        for (name, repo) in &cfg.repos {
+            if exists(name) != Some(false) {
+                continue;
+            }
+            // Made from its borg 1 repo's key material, so that one comes
+            // first; a successful init runs this again.
+            if let Some(from) = &repo.migrate_from
+                && exists(from) != Some(true)
+            {
+                continue;
+            }
+            let queued = self
+                .state
+                .lock()
+                .expect("lock")
+                .live
+                .values()
+                .any(|l| l.info.repo == *name && l.info.kind == "init");
+            if queued {
+                continue;
+            }
+            match self.start_repo_op(name, maint::Op::AutoInit) {
+                Ok(run) => info!(repo = %name, %run, "new repo in the config: creating it"),
+                Err(e) => warn!(repo = %name, "cannot queue its init: {e}"),
+            }
+        }
+    }
+
     /// Re-read the config. An invalid one is rejected and the running
     /// config stays in effect.
-    pub fn reload(&self) -> Result<(), String> {
+    pub fn reload(self: &Arc<Self>) -> Result<(), String> {
         let result = config::load(&paths::config_file())
             .map_err(|e| e.to_string())
             .and_then(|cfg| {
@@ -749,6 +817,7 @@ impl Daemon {
                 self.state.lock().expect("lock").config_error = None;
                 info!("config reloaded");
                 self.emit(Event::ConfigReloaded);
+                self.auto_init();
                 self.wake_scheduler();
                 Ok(())
             }
@@ -884,6 +953,7 @@ pub async fn run() -> i32 {
             return 1;
         }
     };
+    d.auto_init();
     let sched = tokio::spawn(sched::run(d.clone()));
     let watcher = tokio::spawn(watch_config(d.clone()));
     info!(

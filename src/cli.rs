@@ -65,22 +65,33 @@ enum MsgCmd {
     /// Mount a repo (or one archive) on the client; prints the client path.
     Mount {
         host: String,
-        repo: String,
+        /// The repo (default: the host's first).
+        #[arg(long)]
+        repo: Option<String>,
         archive: Option<String>,
         /// How long before it unmounts (default: the host's mount_max).
         #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
     /// End a mount.
-    Unmount { host: String, repo: String },
+    Unmount {
+        host: String,
+        /// The repo (default: the host's first).
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Add time to a mount (default: the host's mount_max from now).
     Extend {
         host: String,
-        repo: String,
+        /// The repo (default: the host's first).
+        #[arg(long)]
+        repo: Option<String>,
         #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
-    /// Create a repo (server side; local, or over SSH for a remote one).
+    /// Create a repo, or adopt one that's already there (server side; local,
+    /// or over SSH for a remote one). New repos in the config get this
+    /// automatically.
     Init {
         repo: String,
         #[command(flatten)]
@@ -126,7 +137,9 @@ enum MsgCmd {
     /// directory (default `<home>/borg-cube-restore/<repo>-<time>`).
     Restore {
         host: String,
-        repo: String,
+        /// The repo (default: the host's first).
+        #[arg(long)]
+        repo: Option<String>,
         /// Archive name, id, or unique id prefix.
         archive: String,
         /// Paths inside the archive (default: everything).
@@ -137,11 +150,11 @@ enum MsgCmd {
         #[command(flatten)]
         wait: Wait,
     },
-    /// Copy a borg 1 repo's archives into a borg 2 repo (`borg2 transfer`),
-    /// creating it from the old repo's key material if needed.
+    /// Copy a borg 1 repo's archives into this borg 2 repo (`borg2
+    /// transfer`); the repo's `migrate_from` names the borg 1 repo. Safe to
+    /// run again: only what's missing is copied.
     Migrate {
-        from: String,
-        to: String,
+        repo: String,
         #[command(flatten)]
         wait: Wait,
     },
@@ -246,7 +259,7 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         } => (
             Request::Mount {
                 host: host.clone(),
-                repo: r(repo),
+                repo: repo.clone(),
                 archive: archive.clone(),
                 duration: duration.clone(),
             },
@@ -255,7 +268,7 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         MsgCmd::Unmount { host, repo } => (
             Request::Unmount {
                 host: host.clone(),
-                repo: r(repo),
+                repo: repo.clone(),
             },
             false,
         ),
@@ -266,7 +279,7 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         } => (
             Request::Extend {
                 host: host.clone(),
-                repo: r(repo),
+                repo: repo.clone(),
                 duration: duration.clone(),
             },
             false,
@@ -288,20 +301,14 @@ fn to_request(cmd: &MsgCmd) -> (Request, bool) {
         } => (
             Request::Restore {
                 host: host.clone(),
-                repo: r(repo),
+                repo: repo.clone(),
                 archive: archive.clone(),
                 paths: paths.clone(),
                 to: to.clone(),
             },
             wait.wait,
         ),
-        MsgCmd::Migrate { from, to, wait } => (
-            Request::Migrate {
-                from: from.clone(),
-                to: to.clone(),
-            },
-            wait.wait,
-        ),
+        MsgCmd::Migrate { repo, wait } => (Request::Migrate { repo: r(repo) }, wait.wait),
         MsgCmd::Reload => (Request::Reload, false),
         MsgCmd::SetupUrl => (Request::SetupUrl, false),
         MsgCmd::Health => (Request::Health, false),

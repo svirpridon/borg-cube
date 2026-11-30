@@ -58,7 +58,9 @@ pub enum Request {
     Mounts,
     Mount {
         host: String,
-        repo: String,
+        /// None: the host's first repo.
+        #[serde(default)]
+        repo: Option<String>,
         archive: Option<String>,
         /// A duration like "2h"; None means the host's `mount_max`.
         #[serde(rename = "for")]
@@ -66,11 +68,15 @@ pub enum Request {
     },
     Unmount {
         host: String,
-        repo: String,
+        /// None: the host's first repo.
+        #[serde(default)]
+        repo: Option<String>,
     },
     Extend {
         host: String,
-        repo: String,
+        /// None: the host's first repo.
+        #[serde(default)]
+        repo: Option<String>,
         #[serde(rename = "for")]
         duration: Option<String>,
     },
@@ -79,17 +85,19 @@ pub enum Request {
     /// (absolute; default `<home>/borg-cube-restore/<repo>-<time>`).
     Restore {
         host: String,
-        repo: String,
+        /// None: the host's first repo.
+        #[serde(default)]
+        repo: Option<String>,
         archive: String,
         #[serde(default)]
         paths: Vec<String>,
         #[serde(default)]
         to: Option<String>,
     },
-    /// Copy a borg 1 repo's archives into a borg 2 repo (created if needed).
+    /// Copy the borg 1 repo named by this borg 2 repo's `migrate_from`
+    /// into it.
     Migrate {
-        from: String,
-        to: String,
+        repo: String,
     },
 }
 
@@ -334,7 +342,7 @@ mod tests {
         );
         let m = Request::Mount {
             host: "laptop".into(),
-            repo: "laptop".into(),
+            repo: Some("laptop".into()),
             archive: None,
             duration: Some("2h".into()),
         };

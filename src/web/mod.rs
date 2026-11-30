@@ -554,17 +554,17 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
         "cancel" => Request::Cancel { run: f.run.clone() },
         "mount" => Request::Mount {
             host: f.host.clone(),
-            repo: f.repo.clone(),
+            repo: Some(f.repo.clone()),
             archive: opt(&f.archive),
             duration: opt(&f.duration),
         },
         "unmount" => Request::Unmount {
             host: f.host.clone(),
-            repo: f.repo.clone(),
+            repo: Some(f.repo.clone()),
         },
         "extend" => Request::Extend {
             host: f.host.clone(),
-            repo: f.repo.clone(),
+            repo: Some(f.repo.clone()),
             duration: opt(&f.duration),
         },
         "unfreeze" => Request::Unfreeze {
@@ -572,7 +572,7 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
         },
         "restore" => Request::Restore {
             host: f.host.clone(),
-            repo: f.repo.clone(),
+            repo: Some(f.repo.clone()),
             archive: f.archive.clone(),
             paths: Vec::new(),
             to: None,
