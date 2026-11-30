@@ -143,8 +143,15 @@ it (see "Several repos per host").
    export BORG_PASSPHRASE='...'          # only in this process's env
    export BORG_RSH="sh -c 'exec socat - UNIX-CONNECT:<clientdir>/s.sock' relay"
    export BORG_REPO='ssh://borg-cube/<repo path as the serve side sees it>'
-   exec <borg_command...> create <version-specific args> <sources> <excludes>
+   export BORG_RELOCATED_REPO_ACCESS_IS_OK=no BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=no
+   echo "borg-cube-pid $$"
+   exec <borg_command...> create <version-specific args> <sources> <excludes> </dev/null
    ```
+   borg must never prompt: its stdin would otherwise be the rest of the
+   script, so every `BORG_*_IS_OK` is set to `no` and stdin is `/dev/null`.
+   The dummy URL must be the same on every run for a given repo, because
+   borg remembers each repo's location on the client and treats a change
+   as a relocation.
    `sh -c '…' relay` discards the `host borg serve …` arguments borg appends to
    `BORG_RSH`. The hostname in the URL is a dummy; the path must match what
    the serve side's `--restrict-to-repository` allows (for rsync.net, a path
@@ -157,8 +164,13 @@ it (see "Several repos per host").
    listener, kill any `borg serve` or remote `ssh` that is left.
 
 Notes:
-- `/proc/<pid>/environ` is readable only by the same user and root, so an
-  env var is acceptable; the command line is not (`ps` shows it to everyone).
+- `/proc/<pid>/environ` is readable only by the same user, or by root with
+  ptrace rights, so an env var is acceptable; the command line is not (`ps`
+  shows it to everyone). M0 confirmed it: inside a podman container even
+  root couldn't read the client borg's environment.
+- The client learns the repo's *path* on the repo host (it is in
+  `BORG_REPO`, because `--restrict-to-repository` must match it), but not
+  the host, user or key.
 - **If the prefix uses sudo**, sudo strips the environment. Use
   `sudo --preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO`, and a sudoers rule
   limited to that command. Document this in the example config.
@@ -257,6 +269,12 @@ all three cases. Only `ssh.user` and `borg_command` differ.
 | User + sudo | `backup` (or anyone) | `sudo --preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO borg` | everything the sudoers rule allows |
 | Plain user | you | `borg` | only files that user can read (e.g. your home on your desktop) |
 
+- **Client sshd must allow remote forwarding:** `AllowTcpForwarding remote`
+  (or `yes`) and `AllowStreamLocalForwarding yes` (the default). Found in
+  M0: OpenSSH 10 refuses `-R` unix-socket forwards when
+  `AllowTcpForwarding no`, even though no TCP port is involved. `remote`
+  permits only `-R`. Preflight should turn the bare "request was denied"
+  into an error that names this setting.
 - In every mode, the server's key in `authorized_keys` should use
   `restrict,port-forwarding` (or at least `no-pty,no-agent-forwarding,no-X11-forwarding`).
   A forced command isn't possible, because the server sends a different
@@ -873,9 +891,13 @@ tests/integration/   docker compose: server, client(s), fake offsite repo host
 
 ## Milestones
 
+M0 is done (2026-11-29): `spike/tunnel.sh` runs server, client and offsite
+podman containers and passes every M0 check. Findings are folded into
+"The tunnel, exactly" and "Client login modes".
+
 | # | Deliverable | Done when |
 |---|---|---|
-| M0 | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
+| M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
 | M1 | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
 | M2 | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
 | M3 | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
