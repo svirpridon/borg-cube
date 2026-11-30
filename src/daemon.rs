@@ -39,8 +39,9 @@ pub const BUILD: &str = match option_env!("BORG_CUBE_GIT_SHA") {
 
 /// How long a graceful shutdown may take before the daemon exits anyway.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(45);
-/// The health check fails if the scheduler hasn't ticked for this long.
-const HEALTH_STALL: u64 = 120;
+/// The health check fails when the scheduler is this late for the wake-up
+/// it planned.
+const HEALTH_LATE: u64 = 120;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -116,8 +117,9 @@ pub struct Daemon {
     events: broadcast::Sender<Event>,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<JoinSet<()>>,
-    /// When the scheduler last ticked (the health check watches it).
-    pub sched_tick: AtomicU64,
+    /// When the scheduler will look at what's due next, at the latest
+    /// (the health check watches it).
+    pub sched_next: AtomicU64,
     /// Wakes the scheduler early (after a config reload).
     pub sched_wake: Notify,
     pub web: web::WebState,
@@ -139,7 +141,7 @@ impl Daemon {
             events: broadcast::channel(4096).0,
             shutdown: watch::channel(false).0,
             tasks: Mutex::new(JoinSet::new()),
-            sched_tick: AtomicU64::new(now()),
+            sched_next: AtomicU64::new(now()),
             sched_wake: Notify::new(),
         })
     }
@@ -396,22 +398,26 @@ impl Daemon {
 
     // ------------------------------------------------------------ scheduler
 
-    /// The scheduler wants to probe `host`: true if it may (not probing,
-    /// no session, probe interval passed).
-    pub fn claim_probe(&self, host: &str, now: u64) -> bool {
+    /// The scheduler wants to probe `host`. Ok if it may; else when it may
+    /// next (None: a probe or session is running, and its end wakes the
+    /// scheduler).
+    pub fn claim_probe(&self, host: &str, now: u64) -> Result<(), Option<u64>> {
         if self.is_shutting_down() {
-            return false;
+            return Err(None);
         }
         let mut st = self.state.lock().expect("lock");
         if st.sessions.contains(host) {
-            return false;
+            return Err(None);
         }
         let hs = st.hosts.entry(host.to_string()).or_default();
-        if hs.probing || now < hs.next_probe {
-            return false;
+        if hs.probing {
+            return Err(None);
+        }
+        if now < hs.next_probe {
+            return Err(Some(hs.next_probe));
         }
         hs.probing = true;
-        true
+        Ok(())
     }
 
     pub fn probe_done(&self, host: &str, error: Option<String>) {
@@ -426,6 +432,8 @@ impl Daemon {
         hs.probing = false;
         hs.next_probe = now() + every;
         hs.unreachable = error;
+        drop(st);
+        self.sched_wake.notify_one();
     }
 
     pub fn host_not_due(&self, host: &str) {
@@ -438,9 +446,9 @@ impl Daemon {
 
     pub fn health(&self) -> Result<(), String> {
         let mut problems = Vec::new();
-        let age = now().saturating_sub(self.sched_tick.load(Ordering::SeqCst));
-        if age > HEALTH_STALL {
-            problems.push(format!("the scheduler hasn't run for {age}s"));
+        let late = now().saturating_sub(self.sched_next.load(Ordering::SeqCst));
+        if late > HEALTH_LATE {
+            problems.push(format!("the scheduler is {late}s late"));
         }
         if let Err(e) = self.db.ping() {
             problems.push(format!("database not writable: {e}"));
@@ -998,8 +1006,8 @@ mod tests {
         let cfg = config::parse("[web]\norigin = \"https://b.example.com\"\n").unwrap();
         let d = Daemon::new(cfg, Db::memory());
         assert!(d.health().is_ok());
-        d.sched_tick
-            .store(now() - HEALTH_STALL - 5, Ordering::SeqCst);
-        assert!(d.health().unwrap_err().contains("scheduler hasn't run"));
+        d.sched_next
+            .store(now() - HEALTH_LATE - 5, Ordering::SeqCst);
+        assert!(d.health().unwrap_err().contains("scheduler is"));
     }
 }
