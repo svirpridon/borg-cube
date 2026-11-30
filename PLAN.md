@@ -926,9 +926,10 @@ tests/integration/   podman scripts (lib.sh, m1/m2/m6/m7/m8/m9.sh): server, clie
 
 ## Milestones
 
-M0 is done (2026-11-29): `spike/tunnel.sh` runs server, client and offsite
-podman containers and passes every M0 check. Findings are folded into
-"The tunnel, exactly" and "Client login modes".
+M0 is done (2026-11-29): a throwaway bash experiment with server, client
+and offsite podman containers passed every M0 check. It isn't kept;
+`tests/integration/m1.sh` checks the same things against the real daemon.
+Findings are folded into "The tunnel, exactly" and "Client login modes".
 
 M1 is done (2026-11-29): `tests/integration/m1.sh` runs the real daemon
 under tini in a server container and checks a local + offsite backup,
@@ -1122,7 +1123,7 @@ borg 2 archive by id. Notes:
 
 | # | Deliverable | Done when |
 |---|---|---|
-| M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
+| M0 ✅ | A throwaway bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
 | M1 ✅ | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
 | M2 ✅ | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
 | M3 ✅ | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
