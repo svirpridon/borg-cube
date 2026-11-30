@@ -1,0 +1,400 @@
+//! `borg-cube msg …`: the client side of the control socket (PLAN.md
+//! "CLI"). `--json` output is the stable interface; the human-readable
+//! output may change.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::OwnedReadHalf;
+
+use crate::daemon::{VERSION, fmt_time, now};
+use crate::ipc::{Event, Reply, Request, Response, RunInfo, RunStatus, Status};
+use crate::paths;
+
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_NOT_RUNNING: i32 = 3;
+
+#[derive(Args, Debug)]
+pub struct MsgArgs {
+    /// Print the daemon's replies as JSON (the stable interface).
+    #[arg(long, global = true)]
+    json: bool,
+    /// Print the JSON request instead of sending it.
+    #[arg(long, global = true)]
+    print_request: bool,
+    #[command(subcommand)]
+    cmd: MsgCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum MsgCmd {
+    /// Hosts, targets, running jobs.
+    Status,
+    /// Run history, newest first.
+    Runs {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// A run's log.
+    Log {
+        run: String,
+        /// Keep printing until the run finishes.
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Start a backup session now, for all of the host's repos or one.
+    Run {
+        host: String,
+        repo: Option<String>,
+        /// Wait for the runs to finish; exit 1 if any failed.
+        #[arg(short, long)]
+        wait: bool,
+    },
+    /// Cancel a running job (and the rest of its session), with full teardown.
+    Cancel { run: String },
+    /// Re-read the config now.
+    Reload,
+    /// CLI and daemon versions.
+    Version,
+    /// Stream events until interrupted.
+    EventStream,
+}
+
+enum ClientError {
+    NotRunning(String),
+    Other(String),
+}
+
+struct Conn {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    _wr: tokio::net::unix::OwnedWriteHalf,
+}
+
+async fn connect(req: &Request) -> Result<(Conn, Reply), ClientError> {
+    let sock = paths::control_socket();
+    let stream = UnixStream::connect(&sock).await.map_err(|e| {
+        ClientError::NotRunning(format!(
+            "borg-cube daemon is not running at {} ({e})",
+            sock.display()
+        ))
+    })?;
+    let (rd, mut wr) = stream.into_split();
+    let mut line = serde_json::to_string(req).expect("serializable");
+    line.push('\n');
+    wr.write_all(line.as_bytes())
+        .await
+        .map_err(|e| ClientError::Other(format!("sending request: {e}")))?;
+    let mut lines = BufReader::new(rd).lines();
+    let reply = match lines.next_line().await {
+        Ok(Some(l)) => serde_json::from_str::<Reply>(&l)
+            .map_err(|e| ClientError::Other(format!("bad reply from daemon: {e}: {l}")))?,
+        Ok(None) => return Err(ClientError::Other("daemon closed the connection".into())),
+        Err(e) => return Err(ClientError::Other(format!("reading reply: {e}"))),
+    };
+    Ok((Conn { lines, _wr: wr }, reply))
+}
+
+async fn request(req: &Request) -> Result<Response, ClientError> {
+    let (_, reply) = connect(req).await?;
+    reply.map_err(ClientError::Other)
+}
+
+async fn events(conn: &mut Conn) -> Option<Event> {
+    loop {
+        match conn.lines.next_line().await {
+            Ok(Some(l)) => match serde_json::from_str::<Event>(&l) {
+                Ok(e) => return Some(e),
+                Err(_) => continue, // a newer daemon's event we don't know
+            },
+            _ => return None,
+        }
+    }
+}
+
+pub async fn main(args: MsgArgs) -> i32 {
+    let req = match &args.cmd {
+        MsgCmd::Status => Request::Status,
+        MsgCmd::Runs { host, repo, limit } => Request::Runs {
+            host: host.clone(),
+            repo: repo.clone(),
+            limit: Some(*limit),
+        },
+        MsgCmd::Log { run, .. } => Request::Log { run: run.clone() },
+        MsgCmd::Run { host, repo, .. } => Request::Run {
+            host: host.clone(),
+            repo: repo.clone(),
+        },
+        MsgCmd::Cancel { run } => Request::Cancel { run: run.clone() },
+        MsgCmd::Reload => Request::Reload,
+        MsgCmd::Version => Request::Version,
+        MsgCmd::EventStream => Request::EventStream,
+    };
+    if args.print_request {
+        println!("{}", serde_json::to_string(&req).expect("serializable"));
+        return 0;
+    }
+    let result = match args.cmd {
+        MsgCmd::EventStream => event_stream(args.json).await,
+        MsgCmd::Log { run, follow: true } => follow_log(&run, args.json).await,
+        MsgCmd::Run { wait: true, .. } => run_and_wait(&req, args.json).await,
+        MsgCmd::Version => version(args.json).await,
+        _ => match request(&req).await {
+            Ok(resp) => {
+                if args.json {
+                    let ok: Reply = Ok(resp);
+                    println!("{}", serde_json::to_string(&ok).expect("serializable"));
+                } else {
+                    print_human(&resp);
+                }
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        },
+    };
+    match result {
+        Ok(code) => code,
+        Err(ClientError::NotRunning(e)) => {
+            eprintln!("{e}");
+            EXIT_NOT_RUNNING
+        }
+        Err(ClientError::Other(e)) => {
+            if args.json {
+                let err: Reply = Err(e);
+                println!("{}", serde_json::to_string(&err).expect("serializable"));
+            } else {
+                eprintln!("error: {e}");
+            }
+            EXIT_FAILED
+        }
+    }
+}
+
+async fn version(json: bool) -> Result<i32, ClientError> {
+    let Response::Version { version } = request(&Request::Version).await? else {
+        return Err(ClientError::Other("unexpected reply".into()));
+    };
+    if json {
+        println!("{}", serde_json::json!({"cli": VERSION, "daemon": version}));
+    } else {
+        println!("cli:    {VERSION}\ndaemon: {version}");
+        if version != VERSION {
+            eprintln!("warning: the CLI and the daemon differ; restart the daemon after upgrading");
+        }
+    }
+    Ok(0)
+}
+
+async fn event_stream(json: bool) -> Result<i32, ClientError> {
+    let (mut conn, reply) = connect(&Request::EventStream).await?;
+    reply.map_err(ClientError::Other)?;
+    while let Some(ev) = events(&mut conn).await {
+        if json {
+            println!("{}", serde_json::to_string(&ev).expect("serializable"));
+        } else {
+            println!("{}", describe(&ev));
+        }
+    }
+    Ok(0)
+}
+
+async fn follow_log(run: &str, json: bool) -> Result<i32, ClientError> {
+    // Subscribe first, then fetch what's there, then print only newer lines.
+    let (mut conn, reply) = connect(&Request::EventStream).await?;
+    reply.map_err(ClientError::Other)?;
+    let Response::Log { lines } = request(&Request::Log { run: run.into() }).await? else {
+        return Err(ClientError::Other("unexpected reply".into()));
+    };
+    for l in &lines {
+        print_log_line(run, None, l, json);
+    }
+    let seen = lines.len() as u64;
+    let finished = match request(&Request::Runs {
+        host: None,
+        repo: None,
+        limit: Some(10_000),
+    })
+    .await?
+    {
+        Response::Runs(runs) => runs
+            .iter()
+            .find(|r| r.id == run)
+            .is_none_or(|r| r.status.is_finished()),
+        _ => true,
+    };
+    if finished {
+        return Ok(0);
+    }
+    while let Some(ev) = events(&mut conn).await {
+        match ev {
+            Event::LogLine { run: r, n, text } if r == run && n > seen => {
+                print_log_line(run, Some(n), &text, json)
+            }
+            Event::RunFinished(info) if info.id == run => {
+                return Ok(if info.status.is_success() {
+                    0
+                } else {
+                    EXIT_FAILED
+                });
+            }
+            Event::ShuttingDown => {}
+            _ => {}
+        }
+    }
+    Ok(0)
+}
+
+fn print_log_line(run: &str, n: Option<u64>, text: &str, json: bool) {
+    if json {
+        println!("{}", serde_json::json!({"run": run, "n": n, "text": text}));
+    } else {
+        println!("{text}");
+    }
+}
+
+async fn run_and_wait(req: &Request, json: bool) -> Result<i32, ClientError> {
+    let (mut conn, reply) = connect(&Request::EventStream).await?;
+    reply.map_err(ClientError::Other)?;
+    let Response::Started { runs } = request(req).await? else {
+        return Err(ClientError::Other("unexpected reply".into()));
+    };
+    if !json {
+        println!("started {}", runs.join(", "));
+    }
+    let mut pending: HashSet<String> = runs.into_iter().collect();
+    let mut all_ok = true;
+    while !pending.is_empty() {
+        let Some(ev) = events(&mut conn).await else {
+            return Err(ClientError::Other(
+                "lost the connection to the daemon".into(),
+            ));
+        };
+        match ev {
+            Event::RunFinished(info) if pending.remove(&info.id) => {
+                all_ok &= info.status.is_success();
+                if json {
+                    println!("{}", serde_json::to_string(&info).expect("serializable"));
+                } else {
+                    println!("{}", run_line(&info));
+                }
+            }
+            Event::LogLine { run, text, .. } if pending.contains(&run) && !json => {
+                println!("  {run}: {text}");
+            }
+            _ => {}
+        }
+    }
+    Ok(if all_ok { 0 } else { EXIT_FAILED })
+}
+
+fn status_word(s: RunStatus) -> &'static str {
+    match s {
+        RunStatus::Queued => "queued",
+        RunStatus::Running => "running",
+        RunStatus::Succeeded => "succeeded",
+        RunStatus::SucceededWithWarnings => "succeeded with warnings",
+        RunStatus::Failed => "FAILED",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Interrupted => "interrupted",
+    }
+}
+
+fn ago(t: u64) -> String {
+    let d = now().saturating_sub(t);
+    humantime::format_duration(Duration::from_secs(d - d % 60)).to_string()
+}
+
+fn run_line(r: &RunInfo) -> String {
+    let mut s = format!(
+        "{}  {}/{}  {}  started {}",
+        r.id,
+        r.host,
+        r.repo,
+        status_word(r.status),
+        fmt_time(r.started)
+    );
+    if let Some(a) = &r.archive {
+        s.push_str(&format!("  [{}: {} files]", a.name, a.nfiles));
+    }
+    if let Some(e) = &r.error {
+        s.push_str(&format!("  ({e})"));
+    }
+    s
+}
+
+fn describe(ev: &Event) -> String {
+    match ev {
+        Event::State(s) => format!(
+            "state: {} host(s), {} running",
+            s.hosts.len(),
+            s.running.len()
+        ),
+        Event::RunStarted(r) => format!("started  {}", run_line(r)),
+        Event::RunFinished(r) => format!("finished {}", run_line(r)),
+        Event::LogLine { run, text, .. } => format!("{run}: {text}"),
+        Event::ConfigReloaded => "config reloaded".into(),
+        Event::ConfigRejected { error } => format!("config rejected:\n{error}"),
+        Event::ShuttingDown => "daemon shutting down".into(),
+    }
+}
+
+fn print_status(s: &Status) {
+    println!(
+        "borg-cube daemon {}{}",
+        s.version,
+        if s.shutting_down {
+            " (shutting down)"
+        } else {
+            ""
+        }
+    );
+    if let Some(e) = &s.config_error {
+        println!("\nCONFIG REJECTED (running the previous config):\n{e}");
+    }
+    for h in &s.hosts {
+        println!("\n{}", h.name);
+        for t in &h.targets {
+            let last = match t.last_success {
+                Some(ts) => format!("last success {} ({} ago)", fmt_time(ts), ago(ts)),
+                None => "no success since the daemon started".into(),
+            };
+            let running = t
+                .running
+                .as_ref()
+                .map(|r| format!("  running {r}"))
+                .unwrap_or_default();
+            println!("  {:<20} {last}{running}", t.repo);
+        }
+    }
+    if !s.running.is_empty() {
+        println!("\nrunning:");
+        for r in &s.running {
+            println!("  {}", run_line(r));
+        }
+    }
+}
+
+fn print_human(resp: &Response) {
+    match resp {
+        Response::Handled => println!("ok"),
+        Response::Version { version } => println!("{version}"),
+        Response::Status(s) => print_status(s),
+        Response::Runs(runs) => {
+            for r in runs {
+                println!("{}", run_line(r));
+            }
+        }
+        Response::Log { lines } => {
+            for l in lines {
+                println!("{l}");
+            }
+        }
+        Response::Started { runs } => println!("started {}", runs.join(", ")),
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "borg-cube"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Pull-style borg backups: borg runs on the client, repos and credentials stay on the server"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/svirpridon/borg-cube"
+readme = "README.md"
+keywords = ["borg", "backup", "borgbackup", "ssh"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# async runtime, processes, unix sockets, signals
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "signal", "sync", "time", "fs"] }
+# config model, IPC messages, borg --json output
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
+# "15m", "4h" durations
+humantime = "2"
+# cron schedules (validated now, used by the scheduler in M5)
+croner = "5"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

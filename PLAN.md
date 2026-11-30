@@ -708,6 +708,8 @@ reload` or SIGHUP also reloads it.
   the subcommands listed under "CLI".
 - **Crates:**
   - async and processes: `tokio`
+  - JSON (IPC protocol, borg's `--json` / `--log-json`): `serde_json`
+  - log output: `tracing-subscriber` (fmt only, no env-filter)
   - web: `axum`, plus `tokio-stream` for server-sent events
   - templates: `minijinja` (templates embedded with `include_str!`)
   - SQLite: `rusqlite` with `bundled`
@@ -722,7 +724,11 @@ reload` or SIGHUP also reloads it.
   - passkeys: `webauthn-rs`
   - randomness: `getrandom` (setup token, session IDs)
 
-  Keep this list short; justify any addition.
+  Keep this list short; justify any addition. In use after M1: tokio,
+  serde, serde_json, toml (1.x), clap, tracing, tracing-subscriber,
+  humantime, croner (5.x). The rest arrive with the milestone that needs
+  them; `nix` may not be needed at all (signals to client processes go
+  through ssh, and tokio handles local children).
 - **Build:** static musl binary (`x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`).
 - **Config:** TOML (see above).
@@ -895,10 +901,28 @@ M0 is done (2026-11-29): `spike/tunnel.sh` runs server, client and offsite
 podman containers and passes every M0 check. Findings are folded into
 "The tunnel, exactly" and "Client login modes".
 
+M1 is done (2026-11-29): `tests/integration/m1.sh` runs the real daemon
+under tini in a server container and checks a local + offsite backup,
+excludes, a wrong host key, `msg cancel` and SIGTERM mid-run (both clean
+up on both machines), and no passphrase in any command line. Notes from
+building it:
+- Run history and `last_success` are in memory until M4 adds SQLite; run
+  logs are files under `/var/lib/borg-cube/logs/`.
+- `msg cancel <run>` cancels the run's whole host session (the remaining
+  targets are marked cancelled too).
+- ssh exits 255 when the connection drops; such a run is "interrupted",
+  not "failed".
+- The preflight sweep only removes `/tmp/borg-cube.*` dirs older than 24 h,
+  because two host entries can log in as the same user and run at once.
+- `pre_hook` / `post_hook` are parsed and validated but not run yet; a run
+  logs a warning if they are set (do this in M5).
+- `borg_version = 2` passes validation, but a job for it fails with
+  "not supported yet (M9)".
+
 | # | Deliverable | Done when |
 |---|---|---|
 | M0 ✅ | `spike/tunnel.sh`: bash proof of the tunnel with borg 1.4, to a local repo and to a remote one (`ssh repohost borg serve` behind the socket) | `borg create` from a client into both repos works; the client has no key and never learns the remote host; the passphrase doesn't show in `ps` |
-| M1 | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
+| M1 ✅ | Cargo project (`borg-cube`), `ci.yml`, config model + validation, host keys + `keyscan`, `BorgBackend` V1, a minimal daemon (no scheduler) with the control socket, `validate`, and `msg run` / `cancel` / `log -f` / `status` / `version` / `event-stream`, to a local repo: ControlMaster, preflight, listener, forward, create, teardown, logs to file; SIGTERM/SIGINT graceful shutdown | Backs up a real host; `cancel` and SIGTERM mid-run clean up on both ends; a wrong host key refuses to connect; CI runs fmt, clippy and tests on PRs |
 | M2 | Repo ops: `init`, per-repo lock, prune + compact after the session, `check`; tamper check + freeze/unfreeze | Retention applied; no lock collisions under concurrent triggers; a client-side delete freezes the repo |
 | M3 | Remote repos + several repos per host: `remote = {…}`, remote preflight, all repo ops over SSH, targets run in order in one session | One session backs a host up to a local repo and to rsync.net; prune, check and the tamper check work on the remote repo; a failing offsite target doesn't affect the local one |
 | M4 | Archive list in SQLite + reconcile; `archives`, `reindex` | The archive rows match the repo after create and prune, for local and remote repos |
