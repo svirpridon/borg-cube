@@ -114,7 +114,7 @@ done
 n_index=$(json archives laptop | count '"id":')
 n_repo=$(server_borg laptop list --short | wc -l)
 check "the deleted archive stays in the index as evidence ($n_index vs $n_repo)" test "$n_index" -gt "$n_repo"
-msg status | grep -q 'FROZEN' && ok "msg status shows FROZEN" || bad "msg status shows FROZEN"
+check "msg status shows FROZEN" grep -q 'FROZEN' <<<"$(msg status)"
 
 write_config ""   # evil goes again
 restart_server

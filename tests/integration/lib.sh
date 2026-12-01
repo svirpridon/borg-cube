@@ -168,7 +168,7 @@ clean_both_ends() {
 
 wait_for_create() { # run id
   for _ in $(seq 100); do
-    msg log "$1" 2>/dev/null | grep -q 'borg create ->' && return 0
+    grep -q 'borg create ->' <<<"$(msg log "$1" 2>/dev/null)" && return 0
     sleep 0.1
   done
   return 1
