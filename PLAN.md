@@ -836,11 +836,13 @@ and in a Quadlet `.container` unit `PodmanArgs=--stop-timeout=60` plus
 
 ## CI and publishing (GitHub Actions)
 
-- **`.github/workflows/ci.yml`**, on pull requests and pushes to `main`:
-  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test`; the compose integration suite once it exists; and an image
-  build without pushing.
-- **`.github/workflows/image.yml`**, on pushes to `main` and `v*` tags:
+- **`.github/workflows/ci.yml`**, on pull requests and pushes to `main` and
+  `v*` tags: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test`; the compose integration suite once it exists; and
+  an image build without pushing. On pushes, a final `publish` job calls
+  `image.yml` once every other job has passed.
+- **`.github/workflows/image.yml`**, a reusable workflow called by `ci.yml`
+  on pushes to `main` and `v*` tags:
   - Build `linux/amd64` and `linux/arm64` on **native runners**
     (`ubuntu-24.04`, `ubuntu-24.04-arm`), push each by digest, then merge
     them into one manifest list. This avoids QEMU, which would make the Rust

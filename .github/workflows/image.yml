@@ -1,16 +1,11 @@
 # Build the container image for amd64 and arm64 on native runners and
 # publish it to GHCR (PLAN.md "CI and publishing"). main → edge + sha-*,
-# v* tags → semver + latest. Pull requests never push (ci.yml builds the
-# image without pushing).
+# v* tags → semver + latest. Called by ci.yml's publish job, only on pushes
+# and only after every CI job passes; pull requests never push.
 name: Image
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-
-permissions:
-  contents: read
+  workflow_call:
 
 env:
   # Written out (not github.repository) so it stays the same across the

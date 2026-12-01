@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -38,9 +39,20 @@ jobs:
 
   image:
     # The release image builds (amd64) on every PR and runs as the README
-    # says; image.yml publishes.
+    # says; the publish job below pushes it.
     runs-on: ubuntu-24.04
     needs: check
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: tests/integration/m8.sh
+
+  publish:
+    # Multi-arch build and push to GHCR, only once everything above passes.
+    if: github.event_name == 'push'
+    needs: [check, integration, image]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/image.yml
