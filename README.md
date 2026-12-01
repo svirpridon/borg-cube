@@ -42,7 +42,7 @@ by the repo's retention.
 ## Install
 
 The image is `ghcr.io/svirpridon/borg-cube` (`latest` for releases, `edge`
-for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
+for `main`), for amd64 and arm64. It contains borg 1.4.
 
 1. **The server's SSH key** (one key for clients and offsite hosts):
    ```sh
@@ -55,8 +55,8 @@ for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
    head -c 32 /dev/urandom | base64 > laptop.pass
    podman secret create borg-cube-passphrase-laptop ./laptop.pass
    ```
-3. **The config**, in a directory (live reload needs the directory, not the
-   file): start from [examples/config.toml](examples/config.toml). For each
+3. **The config**, in a directory (a single-file bind mount can keep
+   showing the old file after an editor saves by rename): start from [examples/config.toml](examples/config.toml). For each
    client, `borg-cube keyscan <hostname>` prints its `host_key` line; check
    the fingerprint on the machine itself.
 4. **Run it**: [examples/borg-cube.container](examples/borg-cube.container)
@@ -71,10 +71,16 @@ for `main`), for amd64 and arm64. It contains borg 1.4 and borg 2 (beta).
    ```
    Keep the fixed `--hostname` and the 60 s stop timeout: running backups
    get time to save a checkpoint when the host shuts down.
+
+   `/srv/borg` must not be empty for borg-cube to create local repos on
+   its own (a mounted ext4 disk has `lost+found`; an empty directory looks
+   like a disk that didn't mount). On a fresh, empty volume, create the
+   first repo with `borg-cube msg init <repo>`.
 5. **Log in to the web UI**: on first start the log shows
-   `SETUP: open https://…/setup#<token>`. Open it, register a passkey,
-   paste the `[[web.passkeys]]` snippet into the config and save; then log
-   in. (`borg-cube msg setup-url` reprints the link.) The UI needs HTTPS or
+   `SETUP: open https://…/setup#<token>`. Open it and register a passkey;
+   then log in. (`borg-cube msg setup-url` reprints the link.) Lost every
+   passkey? `borg-cube msg reset-passkeys` removes them all, logs everyone
+   out and prints a new setup link. The UI needs HTTPS or
    `localhost`: put it behind a TLS reverse proxy, or use
    `ssh -L 8484:localhost:8484 server` and `origin = "http://localhost:8484"`.
 
@@ -157,8 +163,8 @@ offsite copy.
 ## Using it
 
 Everything that talks to the daemon is `borg-cube msg <command>` (inside
-the container: `podman exec borg-cube borg-cube msg …`); `--json` gives the
-stable machine-readable output.
+the container: `podman exec borg-cube borg-cube msg …`); `--json` prints
+the daemon's replies as JSON.
 
 ```sh
 borg-cube msg status                   # hosts, targets, repos, mounts, frozen repos
@@ -176,16 +182,15 @@ Commands that act on a host (`mount`, `unmount`, `extend`, `restore`) use
 the host's first repo; `--repo laptop-offsite` picks another. Repo
 commands (`archives`, `check`, `prune`, …) take the repo's name.
 
-`borg-cube msg --help` lists them all. The daemon reloads the config when
-the file is saved (or on `msg reload` / SIGHUP); an invalid config is
-rejected and the previous one keeps running.
+`borg-cube msg --help` lists them all. The config is read once at
+startup: after editing it, check it with `borg-cube validate`, then
+restart the container. A broken config stops the daemon from starting.
 
-**New repos are created for you**: when the daemon starts or the config is
-reloaded, each repo it hasn't seen before is created (an `init` run), or
-adopted if a repo is already there. A repo borg-cube has used before that
-goes missing (a disk that didn't mount, a changed path) is never created
-again on its own: its backups fail with an error until it's back.
-`msg init <repo>` makes a new, empty one on purpose.
+**New repos are created for you**: when the daemon starts, each repo gets
+an `init` run that adopts it if it's
+there and creates it if not. A local repo is only created if `/srv/borg`
+already holds something, so a disk that didn't mount doesn't get a fresh
+empty repo; `msg init <repo>` creates one regardless.
 
 **A frozen repo** means an archive vanished without borg-cube pruning it —
 a client deleted it through its tunnel. Prune, compact and check stop for
@@ -197,25 +202,6 @@ back: see borg's documentation on append-only mode. Then
 lock timeout; `borg-cube msg break-lock <repo>` clears it. Local repos'
 stale locks are cleared at startup.
 
-## Moving a repo to borg 2
-
-Add the borg 2 repo with `migrate_from` naming the borg 1 one, **in the
-same save that adds it**, so it's created from the old repo's key material:
-
-```toml
-[repos.laptop2]
-borg_version = 2
-migrate_from = "laptop"
-```
-
-Then `borg-cube msg migrate laptop2` copies the archives over (`borg2
-transfer`; safe to run again, it copies only what's missing). Once you're
-happy, point the host's `repos` at `laptop2` (and its `borg_command` at
-the client's borg 2, if that isn't `borg`). The data is re-chunked (borg 2 has no BLAKE2 chunk ids), so the
-archive ids change; migrated archives keep their borg 1 names and aren't
-pruned by the host's retention, so remove them by hand when they're no
-longer wanted. At most one of the two repos can be remote.
-
 ## Development
 
 ```sh
@@ -223,11 +209,10 @@ mise install                      # rust, borg, socat (podman from your distro)
 cargo test                        # unit tests, including the web UI with a software passkey
 tests/integration/m1.sh           # tunnel, cancel, shutdown, secrets (podman)
 tests/integration/m2.sh           # repo jobs, tamper freeze, locks, scheduler, recovery
-tests/integration/m6.sh           # web UI: setup, passkey, login, actions, live reload
+tests/integration/m6.sh           # web UI: setup, passkey, login, actions, passkey reset
 tests/integration/m7.sh           # client mounts in all three login modes
 tests/integration/m8.sh           # the release image, run as above
-tests/integration/m9.sh           # borg 2 (builds a borg 2 test image once)
-tests/integration/m10.sh          # per-target schedules, restore
+tests/integration/m10.sh          # repo creation, per-target schedules, restore
 ```
 
 The integration tests build the static binary in `rust:alpine` and run a

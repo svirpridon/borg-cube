@@ -34,7 +34,6 @@ jobs:
       - run: tests/integration/m2.sh
       - run: tests/integration/m6.sh
       - run: tests/integration/m7.sh
-      - run: tests/integration/m9.sh
       - run: tests/integration/m10.sh
 
   image:

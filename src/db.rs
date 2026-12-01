@@ -1,5 +1,5 @@
 //! SQLite (PLAN.md "SQLite"): run history, per-target and per-repo state,
-//! the archive index, passkey counters and web sessions. A cache of what
+//! the archive index, passkeys and web sessions. A cache of what
 //! the repos say, plus borg-cube's own history; the repos are the truth.
 
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::ipc::{ArchiveInfo, ArchiveSizes, ArchiveStats, Frozen, RunInfo, RunStatus};
+use crate::ipc::{ArchiveInfo, ArchiveSizes, ArchiveStats, Frozen, RunInfo, RunKind, RunStatus};
 
 const MIGRATIONS: &[&str] = &[
     // 1
@@ -28,22 +28,10 @@ CREATE TABLE archives(
   repo TEXT NOT NULL, borg_id TEXT NOT NULL, name TEXT NOT NULL, start TEXT, end TEXT,
   hostname TEXT, nfiles INTEGER, original_size INTEGER, compressed_size INTEGER,
   deduplicated_size INTEGER, PRIMARY KEY(repo, borg_id));
-CREATE TABLE passkey_counters(credential_id TEXT PRIMARY KEY, sign_count INTEGER NOT NULL);
+CREATE TABLE passkeys(
+  credential_id TEXT PRIMARY KEY, name TEXT NOT NULL, passkey TEXT NOT NULL,
+  sign_count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE web_sessions(id_hash TEXT PRIMARY KEY, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
-"#,
-    // 2: when borg-cube first saw the repo exist. A known repo that goes
-    // missing is an error, never silently created again. Existing installs:
-    // a repo with indexed archives, a check or a successful run exists.
-    r#"
-ALTER TABLE repo_state ADD COLUMN exists_since INTEGER;
-INSERT OR IGNORE INTO repo_state(repo, first_seen)
-  SELECT DISTINCT repo, CAST(strftime('%s', 'now') AS INTEGER) FROM archives
-  UNION SELECT DISTINCT repo, CAST(strftime('%s', 'now') AS INTEGER) FROM runs
-    WHERE repo != '' AND status IN ('Succeeded', 'SucceededWithWarnings');
-UPDATE repo_state SET exists_since = first_seen
-  WHERE last_check IS NOT NULL
-     OR repo IN (SELECT repo FROM archives)
-     OR repo IN (SELECT repo FROM runs WHERE status IN ('Succeeded', 'SucceededWithWarnings'));
 "#,
 ];
 
@@ -64,11 +52,22 @@ pub struct RepoState {
     pub frozen: Option<Frozen>,
     pub last_check: Option<u64>,
     pub last_check_ok: Option<bool>,
-    /// When borg-cube first saw the repo exist (None: never yet).
-    pub exists_since: Option<u64>,
 }
 
 type R<T> = Result<T, String>;
+
+/// A unit enum variant as the word serde gives it ("Succeeded", "break-lock").
+fn word<T: serde::Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => unreachable!("a unit variant serializes to a string"),
+    }
+}
+
+/// The variant for a word `word` wrote.
+fn from_word<T: serde::de::DeserializeOwned>(s: String) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(s)).ok()
+}
 
 fn e(err: rusqlite::Error) -> String {
     format!("database: {err}")
@@ -144,10 +143,10 @@ impl Db {
                     r.id,
                     r.host,
                     r.repo,
-                    r.kind,
+                    word(&r.kind),
                     r.started,
                     r.ended,
-                    r.status.as_str(),
+                    word(&r.status),
                     r.exit_code,
                     r.error,
                     stats
@@ -240,49 +239,46 @@ impl Db {
 
     // ------------------------------------------------------------ repos
 
-    pub fn repo_state(&self, repo: &str, now: u64) -> R<RepoState> {
-        let c = self.c();
-        c.execute(
-            "INSERT OR IGNORE INTO repo_state(repo, first_seen) VALUES (?1, ?2)",
-            params![repo, now],
-        )
-        .map_err(e)?;
-        c.query_row(
-            "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok, exists_since
-             FROM repo_state WHERE repo = ?1",
-            [repo],
-            |r| {
-                let at: Option<u64> = r.get(1)?;
-                let reason: Option<String> = r.get(2)?;
-                Ok(RepoState {
-                    first_seen: r.get(0)?,
-                    frozen: at.map(|at| Frozen {
-                        at,
-                        reason: reason.unwrap_or_default(),
-                    }),
-                    last_check: r.get(3)?,
-                    last_check_ok: r.get(4)?,
-                    exists_since: r.get(5)?,
-                })
-            },
-        )
-        .map_err(e)
-    }
-
-    /// Record that the repo exists (the first time only).
-    pub fn mark_exists(&self, repo: &str, at: u64) -> R<()> {
-        self.repo_state(repo, at)?;
+    /// Start tracking a repo (from `now`, for its first check), unless it
+    /// already is.
+    pub fn add_repo(&self, repo: &str, now: u64) -> R<()> {
         self.c()
             .execute(
-                "UPDATE repo_state SET exists_since = ?2 WHERE repo = ?1 AND exists_since IS NULL",
-                params![repo, at],
+                "INSERT OR IGNORE INTO repo_state(repo, first_seen) VALUES (?1, ?2)",
+                params![repo, now],
             )
             .map(|_| ())
             .map_err(e)
     }
 
+    /// A repo's state; all defaults if it isn't tracked (see `add_repo`).
+    pub fn repo_state(&self, repo: &str) -> R<RepoState> {
+        self.c()
+            .query_row(
+                "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok
+             FROM repo_state WHERE repo = ?1",
+                [repo],
+                |r| {
+                    let at: Option<u64> = r.get(1)?;
+                    let reason: Option<String> = r.get(2)?;
+                    Ok(RepoState {
+                        first_seen: r.get(0)?,
+                        frozen: at.map(|at| Frozen {
+                            at,
+                            reason: reason.unwrap_or_default(),
+                        }),
+                        last_check: r.get(3)?,
+                        last_check_ok: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(e)
+    }
+
     pub fn freeze(&self, repo: &str, at: u64, reason: &str) -> R<()> {
-        self.repo_state(repo, at)?;
+        self.add_repo(repo, at)?;
         self.c()
             .execute(
                 "UPDATE repo_state SET frozen_at = ?2, frozen_reason = ?3 WHERE repo = ?1",
@@ -303,7 +299,7 @@ impl Db {
     }
 
     pub fn record_check(&self, repo: &str, at: u64, ok: bool) -> R<()> {
-        self.repo_state(repo, at)?;
+        self.add_repo(repo, at)?;
         self.c()
             .execute(
                 "UPDATE repo_state SET last_check = ?2, last_check_ok = ?3 WHERE repo = ?1",
@@ -409,10 +405,44 @@ impl Db {
 
     // ------------------------------------------------------------ web
 
+    /// The registered passkeys: (name, serialized passkey).
+    pub fn passkeys(&self) -> R<Vec<(String, String)>> {
+        let c = self.c();
+        let mut st = c
+            .prepare("SELECT name, passkey FROM passkeys ORDER BY created")
+            .map_err(e)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect())
+            .map_err(e)
+    }
+
+    pub fn has_passkeys(&self) -> R<bool> {
+        self.c()
+            .query_row("SELECT EXISTS(SELECT 1 FROM passkeys)", [], |r| r.get(0))
+            .map_err(e)
+    }
+
+    pub fn add_passkey(&self, credential_id: &str, name: &str, passkey: &str, now: u64) -> R<()> {
+        self.c()
+            .execute(
+                "INSERT INTO passkeys(credential_id, name, passkey, created) VALUES (?1, ?2, ?3, ?4)",
+                params![credential_id, name, passkey, now],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    /// Forget every passkey and end every session (`msg reset-passkeys`).
+    pub fn reset_passkeys(&self) -> R<()> {
+        self.c()
+            .execute_batch("DELETE FROM passkeys; DELETE FROM web_sessions;")
+            .map_err(e)
+    }
+
     pub fn passkey_counter(&self, credential_id: &str) -> R<u32> {
         self.c()
             .query_row(
-                "SELECT sign_count FROM passkey_counters WHERE credential_id = ?1",
+                "SELECT sign_count FROM passkeys WHERE credential_id = ?1",
                 [credential_id],
                 |r| r.get(0),
             )
@@ -424,8 +454,7 @@ impl Db {
     pub fn set_passkey_counter(&self, credential_id: &str, n: u32) -> R<()> {
         self.c()
             .execute(
-                "INSERT INTO passkey_counters(credential_id, sign_count) VALUES (?1, ?2)
-                 ON CONFLICT(credential_id) DO UPDATE SET sign_count = ?2",
+                "UPDATE passkeys SET sign_count = ?2 WHERE credential_id = ?1",
                 params![credential_id, n],
             )
             .map(|_| ())
@@ -468,16 +497,22 @@ impl Db {
 }
 
 fn row_to_run(r: &rusqlite::Row) -> rusqlite::Result<RunInfo> {
-    let status: String = r.get(6)?;
+    let kind: String = r.get(3)?;
     let stats: Option<String> = r.get(9)?;
     Ok(RunInfo {
         id: r.get(0)?,
         host: r.get(1)?,
         repo: r.get(2)?,
-        kind: r.get(3)?,
+        kind: from_word::<RunKind>(kind.clone()).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                format!("unknown run kind {kind:?}").into(),
+            )
+        })?,
         started: r.get(4)?,
         ended: r.get(5)?,
-        status: RunStatus::parse(&status),
+        status: from_word(r.get(6)?).unwrap_or(RunStatus::Failed),
         exit_code: r.get(7)?,
         error: r.get(8)?,
         archive: stats.and_then(|s| serde_json::from_str::<ArchiveStats>(&s).ok()),
@@ -493,7 +528,7 @@ mod tests {
             id: id.into(),
             host: "laptop".into(),
             repo: "laptop".into(),
-            kind: "create".into(),
+            kind: RunKind::Create,
             started: 100,
             ended: None,
             status,
@@ -536,46 +571,30 @@ mod tests {
     }
 
     #[test]
-    fn exists_since_is_set_once() {
-        let db = Db::memory();
-        assert_eq!(db.repo_state("r", 5).unwrap().exists_since, None);
-        db.mark_exists("r", 7).unwrap();
-        db.mark_exists("r", 9).unwrap();
-        assert_eq!(db.repo_state("r", 9).unwrap().exists_since, Some(7));
-    }
-
-    #[test]
-    fn upgrade_marks_repos_already_in_use() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{}; PRAGMA user_version = 1;", MIGRATIONS[0]))
-            .unwrap();
-        conn.execute_batch(
-            "INSERT INTO repo_state(repo, first_seen) VALUES ('unused', 1), ('checked', 2);
-             UPDATE repo_state SET last_check = 3 WHERE repo = 'checked';
-             INSERT INTO archives(repo, borg_id, name) VALUES ('indexed', 'x', 'a');
-             INSERT INTO runs(id, host, repo, kind, started, status)
-               VALUES ('1', 'h', 'backed-up', 'create', 4, 'Succeeded'),
-                      ('2', 'h', 'failing', 'create', 4, 'Failed');",
-        )
-        .unwrap();
-        let db = Db::init(conn).unwrap();
-        let known = |r: &str| db.repo_state(r, 100).unwrap().exists_since.is_some();
-        assert!(known("checked") && known("indexed") && known("backed-up"));
-        assert!(!known("unused") && !known("failing"));
+    fn enums_are_stored_as_words() {
+        assert_eq!(
+            word(&RunStatus::SucceededWithWarnings),
+            "SucceededWithWarnings"
+        );
+        assert_eq!(word(&RunKind::BreakLock), "break-lock");
+        assert_eq!(
+            from_word::<RunKind>("break-lock".into()),
+            Some(RunKind::BreakLock)
+        );
+        assert_eq!(from_word::<RunStatus>("nope".into()), None);
     }
 
     #[test]
     fn freeze_and_archives() {
         let db = Db::memory();
-        assert!(db.repo_state("r", 5).unwrap().frozen.is_none());
+        db.add_repo("r", 5).unwrap();
+        assert!(db.repo_state("r").unwrap().frozen.is_none());
         db.freeze("r", 6, "gone").unwrap();
-        assert_eq!(
-            db.repo_state("r", 7).unwrap().frozen.unwrap().reason,
-            "gone"
-        );
-        assert_eq!(db.repo_state("r", 7).unwrap().first_seen, 5);
+        assert_eq!(db.repo_state("r").unwrap().frozen.unwrap().reason, "gone");
+        db.add_repo("r", 7).unwrap();
+        assert_eq!(db.repo_state("r").unwrap().first_seen, 5, "kept");
         db.unfreeze("r").unwrap();
-        assert!(db.repo_state("r", 7).unwrap().frozen.is_none());
+        assert!(db.repo_state("r").unwrap().frozen.is_none());
 
         let a = ArchiveInfo {
             id: "x".into(),

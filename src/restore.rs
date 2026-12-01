@@ -4,38 +4,26 @@
 
 use std::sync::Arc;
 
-use crate::borg::{self, ArchiveRef};
+use crate::borg;
+use crate::client::{self, Undo};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, fmt_time, now};
-use crate::ipc::ArchiveInfo;
+use crate::ipc::{ArchiveInfo, RunKind};
 use crate::job::{self, Finished, JobError, Stop};
+use crate::mount;
 use crate::shell::quote;
-use crate::ssh::{Master, Target};
-use crate::{maint, mount, paths, runner};
+use crate::ssh::Master;
 
 /// Validate and queue a restore; returns the run id.
 pub fn start(
     d: &Arc<Daemon>,
-    host: &str,
-    repo: &str,
+    host: Host,
+    repo: Repo,
     archive: &str,
     paths: Vec<String>,
     to: Option<String>,
 ) -> Result<String, String> {
-    if d.is_shutting_down() {
-        return Err("the daemon is shutting down".into());
-    }
-    let cfg = d.config();
-    let h = cfg
-        .hosts
-        .get(host)
-        .ok_or_else(|| format!("no host {host:?} in the config"))?
-        .clone();
-    if !h.repos.iter().any(|r| r == repo) {
-        return Err(format!("host {host} has no repo {repo:?}"));
-    }
-    let r = cfg.repos.get(repo).expect("validated").clone();
-    let a = mount::resolve_archive(d, repo, archive)?;
+    let archive = mount::resolve_archive(d, &repo.name, archive)?;
     if let Some(t) = &to
         && (!t.starts_with('/') || t.split('/').any(|c| c == ".."))
     {
@@ -47,22 +35,17 @@ pub fn start(
         .map(|p| p.trim_start_matches('/').to_string())
         .filter(|p| !p.is_empty())
         .collect();
-    let (run, cancel) = d.start_run(host, repo, "restore")?;
-    let dd = d.clone();
-    let id = run.clone();
+    let (h, r) = (host.name.clone(), repo.name.clone());
     let restore = Restore {
-        host: h,
-        repo: r,
-        archive: a,
+        host,
+        repo,
+        archive,
         paths,
         to,
     };
-    d.clone().spawn_task(async move {
-        let mut stop = Stop::new(cancel, dd.shutdown_signal());
-        let f = restore.job(&dd, &id, &mut stop).await;
-        dd.finish(&id, f);
-    });
-    Ok(run)
+    d.spawn_run(&h, &r, RunKind::Restore, async move |d, run, mut stop| {
+        restore.job(&d, &run, &mut stop).await
+    })
 }
 
 /// One restore, as asked for.
@@ -84,24 +67,16 @@ impl Restore {
             Ok(g) => g,
             Err(r) => return Finished::stopped(r),
         };
-        d.mark_running(run);
-        let ctl = paths::runtime_dir().join(format!("ctl-{}-restore-{}", host.name, repo.name));
-        let m = match stop.run(Master::open(Target::host(host), ctl)).await {
+        let name = format!("{}-restore-{}", host.name, repo.name);
+        let m = match client::connect(d, host, &name, run, stop).await {
             Ok(m) => m,
             Err(e) => return e.into(),
         };
-        let mut undo = runner::Undo::default();
-        let result = (self.steps(d, &m, run, stop, &mut undo).await).unwrap_or_else(Finished::from);
-        let touched = undo.forward.is_some();
-        runner::teardown(d, &m, run, undo).await;
+        let result = client::in_tunnel(d, &m, repo, run, &what, stop, async |stop, undo| {
+            self.steps(d, &m, run, stop, undo).await
+        })
+        .await;
         m.close().await;
-        if touched
-            && stop.now().is_none()
-            && let Err(JobError::Failed(e)) =
-                maint::reconcile(d, repo, Some(&what), run, stop).await
-        {
-            d.log(run, format!("tamper check: {e}"));
-        }
         result
     }
 
@@ -111,11 +86,10 @@ impl Restore {
         m: &Master,
         run: &str,
         stop: &mut Stop,
-        undo: &mut runner::Undo,
+        undo: &mut Undo,
     ) -> Result<Finished, JobError> {
         let (host, repo, archive) = (&self.host, &self.repo, &self.archive);
-        let backend = borg::backend(repo);
-        let t = runner::open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo).await?;
+        let t = client::open_tunnel(d, m, host, &host.borg_command, repo, run, stop, undo).await?;
         let dest = match &self.to {
             Some(t) => t.clone(),
             None => format!(
@@ -131,19 +105,15 @@ impl Restore {
                 .into());
         }
         let mut argv = host.borg_command.clone();
-        let which = ArchiveRef {
-            name: &archive.name,
-            id: &archive.id,
-        };
-        argv.extend(backend.extract_args(&which, &self.paths));
+        argv.extend(borg::extract_args(&archive.name, &self.paths));
         let mut what = format!("{}::{}", repo.name, archive.name);
         for p in &self.paths {
             what.push(' ');
             what.push_str(p);
         }
         d.log(run, format!("borg extract {what} -> {}:{dest}", host.name));
-        let job = runner::launch(d, m, repo, &t, &argv, &into_new_dir(&dest), run).await?;
-        let ended = runner::wait_job(d, m, run, job, stop).await;
+        let job = client::launch(d, m, repo, &t, &argv, &into_new_dir(&dest), run).await?;
+        let ended = client::wait_job(d, m, run, job, stop).await;
         if let Some(f) = ended.cut_short() {
             return Ok(f);
         }
@@ -155,7 +125,7 @@ impl Restore {
         if code == Some(NOT_EMPTY) {
             return Ok(failed(format!("{dest} on {} is not empty", host.name)));
         }
-        let status = backend.outcome(code);
+        let status = borg::outcome(code);
         if !status.is_success() {
             let e = job::exit_error("borg extract", code, ended.last_error.as_deref());
             return Ok(failed(e));

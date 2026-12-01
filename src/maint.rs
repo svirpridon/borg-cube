@@ -11,12 +11,13 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::borg::{self, BorgBackend};
+use crate::borg;
 use crate::config::{Config, Repo, RepoLocation};
-use crate::daemon::{Daemon, now};
+use crate::daemon::{Daemon, NO_RUN, now};
 use crate::index;
-use crate::ipc::RunStatus;
+use crate::ipc::{RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, STOP_GRACE, Stop};
+use crate::paths;
 use crate::secrets;
 
 /// A repo job, as queued by the CLI, the UI, a session or the scheduler.
@@ -24,9 +25,10 @@ use crate::secrets;
 pub enum Op {
     /// `msg init`: create the repo, or adopt it if it's already there.
     Init,
-    /// Queued by the daemon for a repo it has never seen exist: like
-    /// `Init`, but a repo that existed before and is missing now is an
-    /// error (a disk that didn't mount, a wrong path), not a new repo.
+    /// Queued by the daemon for each repo in the config: like `Init`, but
+    /// a local repo is only created if the repos volume already holds
+    /// something (ext4's `lost+found`, other repos), so an unmounted disk
+    /// doesn't get a fresh empty repo.
     AutoInit,
     /// Prune these hosts' archives (all hosts that use the repo when run
     /// from the CLI), then compact.
@@ -38,23 +40,18 @@ pub enum Op {
     Reindex,
     Unfreeze,
     BreakLock,
-    /// Copy this (borg 2) repo's archives from a borg 1 repo.
-    Migrate {
-        from: String,
-    },
 }
 
 impl Op {
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> RunKind {
         match self {
-            Op::Init | Op::AutoInit => "init",
-            Op::Prune { .. } => "prune",
-            Op::Compact => "compact",
-            Op::Check => "check",
-            Op::Reindex => "reindex",
-            Op::Unfreeze => "unfreeze",
-            Op::BreakLock => "break-lock",
-            Op::Migrate { .. } => "migrate",
+            Op::Init | Op::AutoInit => RunKind::Init,
+            Op::Prune { .. } => RunKind::Prune,
+            Op::Compact => RunKind::Compact,
+            Op::Check => RunKind::Check,
+            Op::Reindex => RunKind::Reindex,
+            Op::Unfreeze => RunKind::Unfreeze,
+            Op::BreakLock => RunKind::BreakLock,
         }
     }
 }
@@ -95,28 +92,8 @@ pub async fn server_borg(
     run: &str,
     stop: &mut Stop,
 ) -> Result<BorgRun, JobError> {
-    server_borg_with(d, repo, args, Vec::new(), run, stop).await
-}
-
-/// `server_borg` with extra environment, which replaces variables of the
-/// same name (migrate: the other repo's passphrase and ssh).
-async fn server_borg_with(
-    d: &Arc<Daemon>,
-    repo: &Repo,
-    args: Vec<String>,
-    extra: Vec<(String, String)>,
-    run: &str,
-    stop: &mut Stop,
-) -> Result<BorgRun, JobError> {
-    let passphrase = secrets::passphrase(&repo.name)?;
-    let backend = borg::backend(repo);
-    let mut env = borg::server_env(backend, repo, &passphrase);
-    drop(passphrase);
-    for (k, v) in extra {
-        env.retain(|(x, _)| *x != k);
-        env.push((k, v));
-    }
-    let mut cmd = Command::new(backend.server_binary());
+    let env = borg::server_env(repo, &secrets::passphrase(&repo.name)?);
+    let mut cmd = Command::new(borg::BINARY);
     cmd.args(&args)
         .envs(env)
         .stdin(Stdio::null())
@@ -128,7 +105,7 @@ async fn server_borg_with(
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", backend.server_binary()))?;
+        .map_err(|e| format!("cannot run {}: {e}", borg::BINARY))?;
     let pid = child.id();
     let mut out = child.stdout.take().expect("piped");
     let stdout = tokio::spawn(async move {
@@ -136,7 +113,7 @@ async fn server_borg_with(
         let _ = out.read_to_string(&mut s).await;
         s
     });
-    let stderr = log_borg_stderr(d, run, backend, child.stderr.take().expect("piped"));
+    let stderr = log_borg_stderr(d, run, child.stderr.take().expect("piped"));
 
     let stopped = tokio::select! {
         _ = child.wait() => None,
@@ -168,7 +145,6 @@ async fn server_borg_with(
 pub fn log_borg_stderr(
     d: &Arc<Daemon>,
     run: &str,
-    b: &'static dyn BorgBackend,
     stderr: impl AsyncRead + Unpin + Send + 'static,
 ) -> JoinHandle<Option<String>> {
     let d = d.clone();
@@ -177,7 +153,7 @@ pub fn log_borg_stderr(
         let mut last_error = None;
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(l)) = lines.next_line().await {
-            if let Some(ll) = b.parse_log_line(&l) {
+            if let Some(ll) = borg::parse_log_line(&l) {
                 if matches!(ll.level.as_deref(), Some("ERROR" | "CRITICAL")) {
                     last_error = Some(ll.message.clone());
                 }
@@ -199,13 +175,9 @@ pub async fn check_remote_version(repo: &Repo) -> Result<(), String> {
         return Ok(());
     };
     let t = crate::ssh::Target::repo(repo, r);
-    let out = Command::new("ssh")
-        .args(crate::ssh::base_args(&t))
-        .arg(t.destination())
-        .arg(crate::shell::join(&[
-            r.borg_path.clone(),
-            "--version".into(),
-        ]))
+    let argv = borg::on_repo_host(repo, r, vec!["--version".into()]);
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -222,21 +194,12 @@ pub async fn check_remote_version(repo: &Repo) -> Result<(), String> {
     }
     let line = String::from_utf8_lossy(&out.stdout);
     let line = line.lines().next().unwrap_or("");
-    borg::backend(repo)
-        .check_version(line)
-        .map_err(|e| format!("repo host {} ({}): {e}", r.host, r.borg_path))
+    borg::check_version(line).map_err(|e| format!("repo host {} ({}): {e}", r.host, r.borg_path))
 }
 
 /// Run a repo job: wait for the repo, then do it.
-pub async fn execute(
-    d: &Arc<Daemon>,
-    cfg: &Config,
-    repo_name: &str,
-    op: Op,
-    run: &str,
-    stop: &mut Stop,
-) -> Finished {
-    match op_steps(d, cfg, repo_name, op, run, stop).await {
+pub async fn execute(d: &Arc<Daemon>, repo: &Repo, op: Op, run: &str, stop: &mut Stop) -> Finished {
+    match op_steps(d, repo, op, run, stop).await {
         Ok(status) => Finished {
             status,
             ..Finished::ok()
@@ -247,24 +210,15 @@ pub async fn execute(
 
 async fn op_steps(
     d: &Arc<Daemon>,
-    cfg: &Config,
-    repo_name: &str,
+    repo: &Repo,
     op: Op,
     run: &str,
     stop: &mut Stop,
 ) -> Result<RunStatus, JobError> {
-    let repo = repo_in(cfg, repo_name)?;
     let what = format!("{} {run}", op.kind());
     let _guard = d.lock_repo(&repo.name, &what, run, stop).await?;
-    d.mark_running(run);
     match op {
-        Op::Init | Op::AutoInit => {
-            let src = match &repo.migrate_from {
-                Some(from) => Some(repo_in(cfg, from)?),
-                None => None,
-            };
-            init(d, repo, src, op == Op::AutoInit, run, stop).await?
-        }
+        Op::Init | Op::AutoInit => init(d, repo, op == Op::AutoInit, run, stop).await?,
         Op::Prune { hosts } => return prune(d, repo, &hosts, run, stop).await,
         Op::Compact => compact(d, repo, run, stop).await?,
         Op::Check => check(d, repo, run, stop).await?,
@@ -274,15 +228,8 @@ async fn op_steps(
             d.unfreeze(&repo.name);
             d.log(run, "repo unfrozen; the index now matches the repo");
         }
-        Op::Migrate { from } => {
-            let src = repo_in(cfg, &from)?;
-            let what = format!("migrate {run} to {}", repo.name);
-            let _src_guard = d.lock_repo(&src.name, &what, run, stop).await?;
-            migrate(d, repo, src, run, stop).await?
-        }
         Op::BreakLock => {
-            let args = borg::backend(repo).break_lock_args();
-            server_borg(d, repo, args, run, stop)
+            server_borg(d, repo, borg::break_lock_args(), run, stop)
                 .await?
                 .require("break-lock")?;
         }
@@ -290,94 +237,62 @@ async fn op_steps(
     Ok(RunStatus::Succeeded)
 }
 
-fn repo_in<'a>(cfg: &'a Config, name: &str) -> Result<&'a Repo, String> {
-    cfg.repos
-        .get(name)
-        .ok_or_else(|| format!("no repo {name:?} in the config"))
-}
-
-/// Create the repo, or adopt it if it's there. With `src` (the repo's
-/// `migrate_from`), it's created from that borg 1 repo's key material so
-/// `msg migrate` can fill it.
+/// Create the repo, or adopt it if it's there. `auto` (the daemon's own
+/// init) refuses to create a local repo on an empty repos volume.
 async fn init(
     d: &Arc<Daemon>,
     repo: &Repo,
-    src: Option<&Repo>,
     auto: bool,
     run: &str,
     stop: &mut Stop,
 ) -> Result<(), JobError> {
-    let b = borg::backend(repo);
     check_remote_version(repo).await?;
     let url = borg::server_repo_url(repo);
-    let listed = server_borg(d, repo, b.list_args(), run, stop).await?;
+    let listed = server_borg(d, repo, borg::list_args(), run, stop).await?;
     if listed.ok() {
         d.log(run, format!("repo {} already exists at {url}", repo.name));
-        d.db.mark_exists(&repo.name, now())?;
-        d.auto_init();
         return Ok(());
     }
     if !listed
         .last_error
         .as_deref()
-        .is_some_and(|e| b.is_missing_repo_error(e))
+        .is_some_and(borg::is_missing_repo_error)
     {
         return Err(listed.error("looking for the repo").into());
     }
-    if auto && d.db.repo_state(&repo.name, now())?.exists_since.is_some() {
-        return Err(missing_known_repo(repo).into());
+    if auto && let RepoLocation::Local { .. } = &repo.location {
+        refuse_empty_volume(&paths::repos_dir(), &repo.name)?;
     }
-    // borg 1's init makes parent dirs itself; borg 2's repo-create doesn't.
-    if let RepoLocation::Local { path } = &repo.location
-        && let Some(parent) = path.parent()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    let created = match src {
-        None => {
-            d.log(run, format!("creating repo at {url}"));
-            server_borg(d, repo, b.init_args(), run, stop).await?
-        }
-        Some(src) => {
-            let (create, _, extra) = migrate_commands(repo, src)?;
-            d.log(
-                run,
-                format!(
-                    "creating repo at {url} from {}'s key material (migrate_from)",
-                    src.name
-                ),
-            );
-            server_borg_with(d, repo, create, extra, run, stop).await?
-        }
-    };
-    created.require("init")?;
+    d.log(run, format!("creating repo at {url}"));
+    server_borg(d, repo, borg::init_args(), run, stop)
+        .await?
+        .require("init")?;
     // A new repo: whatever the index held under this name is stale.
     d.db.clear_archives(&repo.name)?;
-    d.db.mark_exists(&repo.name, now())?;
     d.log(
         run,
         "repo created (repokey: the key is in the repo, protected by the passphrase; \
          keep a copy of the passphrase outside this server)",
     );
-    // A repo waiting on this one (its migrate_from) can be created now.
-    d.auto_init();
     Ok(())
 }
 
-/// The error for a repo borg-cube has used before that isn't there now.
-pub fn missing_known_repo(repo: &Repo) -> String {
-    format!(
-        "repo {} existed before but is missing at {}: is its disk mounted and the path \
-         right? borg-cube doesn't create it again on its own; `borg-cube msg init {}` \
-         makes a new, empty repo there",
-        repo.name,
-        borg::server_repo_url(repo),
-        repo.name
-    )
+/// An empty repos volume is most likely a disk that didn't mount (a
+/// mounted ext4 has `lost+found`): don't create a fresh repo in it.
+fn refuse_empty_volume(dir: &std::path::Path, repo: &str) -> Result<(), String> {
+    let empty = std::fs::read_dir(dir).map_or(true, |mut e| e.next().is_none());
+    if empty {
+        return Err(format!(
+            "not creating repo {repo}: {} is empty or missing, so its disk may not be mounted. \
+             If it really is a new, empty volume, run `borg-cube msg init {repo}`",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn refuse_if_frozen(d: &Daemon, repo: &Repo, what: &str) -> Result<(), String> {
-    match d.db.repo_state(&repo.name, now())?.frozen {
+    match d.db.repo_state(&repo.name)?.frozen {
         Some(f) => Err(format!(
             "repo {} is frozen, so no {what}: {}. After a human has looked, run \
              `borg-cube msg unfreeze {}`",
@@ -397,15 +312,12 @@ pub async fn reconcile(
     run: &str,
     stop: &mut Stop,
 ) -> Result<(), JobError> {
-    let b = borg::backend(repo);
-    let r = server_borg(d, repo, b.list_args(), run, stop)
+    let r = server_borg(d, repo, borg::list_args(), run, stop)
         .await?
         .require("listing archives")?;
-    let listed = b
-        .parse_list(&r.stdout)
-        .map_err(|e| format!("listing archives: {e}"))?;
+    let listed = borg::parse_archives(&r.stdout).map_err(|e| format!("listing archives: {e}"))?;
     let indexed = d.db.archives(&repo.name)?;
-    let diff = index::diff(&indexed, &listed, |n| b.is_checkpoint(n));
+    let diff = index::diff(&indexed, &listed, borg::is_checkpoint);
     let drop: Vec<String> = match tamper_after {
         Some(_) => Vec::new(),
         None => diff.missing.iter().map(|a| a.id.clone()).collect(),
@@ -415,12 +327,14 @@ pub async fn reconcile(
         run,
         format!(
             "index: {} archive(s) in the repo, {} new, {} gone",
-            listed.iter().filter(|a| !b.is_checkpoint(&a.name)).count(),
+            listed
+                .iter()
+                .filter(|a| !borg::is_checkpoint(&a.name))
+                .count(),
             diff.new.len(),
             diff.missing.len()
         ),
     );
-    d.db.mark_exists(&repo.name, now())?;
     if let (Some(after), false) = (tamper_after, diff.missing.is_empty()) {
         let reason = index::freeze_reason(&diff.missing, after);
         d.freeze(&repo.name, &reason);
@@ -436,11 +350,7 @@ async fn prune(
     run: &str,
     stop: &mut Stop,
 ) -> Result<RunStatus, JobError> {
-    let b = borg::backend(repo);
-    refuse_if_frozen(d, repo, "prune")?;
-    // Make sure nothing vanished before borg-cube deletes anything itself.
-    reconcile(d, repo, Some(&format!("prune {run}")), run, stop).await?;
-    refuse_if_frozen(d, repo, "prune")?;
+    before_deleting(d, repo, "prune", run, stop).await?;
     let mut status = RunStatus::Succeeded;
     for host in hosts {
         d.log(
@@ -450,26 +360,39 @@ async fn prune(
                 retention_text(&repo.retention)
             ),
         );
-        let r = server_borg(d, repo, b.prune_args(host, &repo.retention), run, stop).await?;
+        let r = server_borg(d, repo, borg::prune_args(host, &repo.retention), run, stop).await?;
         if r.code == Some(1) {
             status = RunStatus::SucceededWithWarnings;
         } else {
             r.require(&format!("prune of {host}'s archives"))?;
         }
     }
-    server_borg(d, repo, b.compact_args(), run, stop)
+    server_borg(d, repo, borg::compact_args(), run, stop)
         .await?
         .require("compact")?;
     reconcile(d, repo, None, run, stop).await?;
     Ok(status)
 }
 
+/// Before borg-cube deletes anything itself: refuse a frozen repo, and make
+/// sure nothing vanished since the index was last brought up to date (that
+/// freezes it too).
+async fn before_deleting(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    what: &str,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<(), JobError> {
+    refuse_if_frozen(d, repo, what)?;
+    reconcile(d, repo, Some(&format!("{what} {run}")), run, stop).await?;
+    refuse_if_frozen(d, repo, what)?;
+    Ok(())
+}
+
 async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
-    refuse_if_frozen(d, repo, "compact")?;
-    reconcile(d, repo, Some(&format!("compact {run}")), run, stop).await?;
-    refuse_if_frozen(d, repo, "compact")?;
-    let args = borg::backend(repo).compact_args();
-    server_borg(d, repo, args, run, stop)
+    before_deleting(d, repo, "compact", run, stop).await?;
+    server_borg(d, repo, borg::compact_args(), run, stop)
         .await?
         .require("compact")?;
     Ok(())
@@ -477,8 +400,7 @@ async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Re
 
 async fn check(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
     refuse_if_frozen(d, repo, "check")?;
-    let args = borg::backend(repo).check_args();
-    let r = server_borg(d, repo, args, run, stop).await?;
+    let r = server_borg(d, repo, borg::check_args(), run, stop).await?;
     // A warning from check is not a pass.
     let ok = r.code == Some(0);
     if let Err(e) = d.db.record_check(&repo.name, now(), ok) {
@@ -491,76 +413,20 @@ async fn check(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Resu
 }
 
 async fn reindex(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
-    let b = borg::backend(repo);
     refuse_if_frozen(d, repo, "reindex (it would erase the evidence)")?;
     d.log(run, "reading every archive's stats (this can take a while)");
-    let r = server_borg(d, repo, b.info_args(), run, stop)
+    let r = server_borg(d, repo, borg::info_args(), run, stop)
         .await?
         .require("info")?;
-    let keep: Vec<_> = b
-        .parse_info(&r.stdout)
+    let keep: Vec<_> = borg::parse_archives(&r.stdout)
         .map_err(|e| format!("info: {e}"))?
         .into_iter()
-        .filter(|a| !b.is_checkpoint(&a.name))
+        .filter(|a| !borg::is_checkpoint(&a.name))
         .collect();
     d.db.clear_archives(&repo.name)?;
     d.db.apply_archives(&repo.name, &keep, &[])?;
     d.log(run, format!("index rebuilt: {} archive(s)", keep.len()));
     Ok(())
-}
-
-/// The `repo-create` and `transfer` arguments for filling `repo` (borg 2)
-/// from `src` (borg 1), and the environment both need to read `src`.
-#[allow(clippy::type_complexity)]
-fn migrate_commands(
-    repo: &Repo,
-    src: &Repo,
-) -> Result<(Vec<String>, Vec<String>, Vec<(String, String)>), String> {
-    let b = borg::backend(repo);
-    let src_pass = secrets::passphrase(&src.name)?;
-    // borg 2 reads the old repo too, so its URL is in borg 2's syntax.
-    let other = borg::url_for(b, src);
-    let mut extra = vec![("BORG_OTHER_PASSPHRASE".to_string(), src_pass)];
-    if let RepoLocation::Remote(_) = &src.location {
-        // The old repo is the remote one: borg 2 reaches it with its ssh
-        // settings and starts its legacy `serve`.
-        for (k, v) in borg::server_env(b, src, "") {
-            if k == "BORG_RSH" || k == "BORG_REMOTE_PATH" {
-                extra.push((k, v));
-            }
-        }
-    }
-    let (Some(create), Some(transfer)) =
-        (b.migrate_args(&other, true), b.migrate_args(&other, false))
-    else {
-        return Err(format!("repo {} can't be a migration target", repo.name));
-    };
-    Ok((create, transfer, extra))
-}
-
-/// Copy a borg 1 repo's archives into this borg 2 repo (created from the
-/// old repo's key material if it isn't there yet). `transfer` only copies
-/// what is missing, so this can run again.
-async fn migrate(
-    d: &Arc<Daemon>,
-    repo: &Repo,
-    src: &Repo,
-    run: &str,
-    stop: &mut Stop,
-) -> Result<(), JobError> {
-    init(d, repo, Some(src), true, run, stop).await?;
-    let (_, transfer, extra) = migrate_commands(repo, src)?;
-    d.log(
-        run,
-        format!(
-            "transferring archives from {} (borg 1) to {}",
-            src.name, repo.name
-        ),
-    );
-    server_borg_with(d, repo, transfer, extra, run, stop)
-        .await?
-        .require("transfer")?;
-    reconcile(d, repo, None, run, stop).await
 }
 
 fn retention_text(r: &crate::config::Retention) -> String {
@@ -593,8 +459,7 @@ pub async fn break_stale_local_locks(d: &Arc<Daemon>, cfg: &Config) {
             continue;
         }
         let mut stop = Stop::new(tokio::sync::watch::channel(false).1, d.shutdown_signal());
-        let args = borg::backend(repo).break_lock_args();
-        match server_borg(d, repo, args, "", &mut stop)
+        match server_borg(d, repo, borg::break_lock_args(), NO_RUN, &mut stop)
             .await
             .and_then(|r| r.require("break-lock"))
         {
@@ -607,4 +472,24 @@ pub async fn break_stale_local_locks(d: &Arc<Daemon>, cfg: &Config) {
 
 fn has_lock(repo: &std::path::Path) -> bool {
     repo.join("lock.exclusive").exists() || repo.join("lock.roster").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_volume_is_not_trusted() {
+        let dir = std::env::temp_dir().join(format!("bc-vol-{}", std::process::id()));
+        assert!(
+            refuse_empty_volume(&dir, "r")
+                .unwrap_err()
+                .contains("may not be mounted")
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(refuse_empty_volume(&dir, "r").is_err());
+        std::fs::create_dir(dir.join("lost+found")).unwrap();
+        assert!(refuse_empty_volume(&dir, "r").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -23,12 +23,11 @@ use crate::db::Db;
 const ORIGIN: &str = "https://backup.example.com";
 const RP: &str = "backup.example.com";
 
-fn cfg_text(extra: &str) -> String {
+fn cfg_text() -> String {
     format!(
         r#"
 [web]
 origin = "{ORIGIN}"
-{extra}
 [repos.laptop]
 [hosts.laptop]
 repos   = ["laptop"]
@@ -39,7 +38,7 @@ sources = ["/home"]
 }
 
 fn daemon() -> Arc<Daemon> {
-    Daemon::new(config::parse(&cfg_text("")).unwrap(), Db::memory())
+    Daemon::new(config::parse(&cfg_text()).unwrap(), Db::memory())
 }
 
 struct Resp {
@@ -100,13 +99,13 @@ fn json(r: &Resp) -> serde_json::Value {
 }
 
 fn token(d: &Daemon) -> String {
-    let url = d.web.setup_url(&d.config()).unwrap();
+    let url = d.web.setup_url(&d.db, &d.config()).unwrap();
     assert!(url.starts_with(&format!("{ORIGIN}/setup#")), "{url}");
     url.split_once('#').unwrap().1.to_string()
 }
 
-/// Register through /setup and put the snippet into the config.
-async fn register(d: &Arc<Daemon>, auth: &Authenticator) -> String {
+/// Register through /setup; the passkey goes into the database.
+async fn register(d: &Arc<Daemon>, auth: &Authenticator) {
     let t = token(d);
     let r = send(
         d,
@@ -137,13 +136,13 @@ async fn register(d: &Arc<Daemon>, auth: &Authenticator) -> String {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let snippet = json(&r)["snippet"].as_str().unwrap().to_string();
-    assert!(
-        snippet.starts_with("[[web.passkeys]]\nname    = \"yubikey 5c\"\npasskey = \""),
-        "{snippet}"
-    );
-    d.set_config(config::parse(&cfg_text(&snippet)).unwrap());
-    snippet
+    let names: Vec<String> =
+        d.db.passkeys()
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+    assert_eq!(names, ["yubikey 5c"]);
 }
 
 /// Log in; returns the session cookie ("bc_session=…").
@@ -192,7 +191,7 @@ async fn setup_register_login_and_use() {
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.headers[header::LOCATION], "/login");
     let r = send(&d, get("/login", None)).await;
-    assert!(r.body.contains("No passkey is configured"));
+    assert!(r.body.contains("No passkey is registered"));
     assert_eq!(send(&d, get("/setup", None)).await.status, StatusCode::OK);
     let r = send(&d, get("/static/app.js", None)).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -243,7 +242,7 @@ async fn setup_register_login_and_use() {
     register(&d, &auth).await;
 
     // setup mode is over
-    assert!(d.web.setup_url(&d.config()).is_err());
+    assert!(d.web.setup_url(&d.db, &d.config()).is_err());
     assert_eq!(
         send(&d, get("/setup", None)).await.status,
         StatusCode::NOT_FOUND
@@ -357,7 +356,7 @@ async fn setup_register_login_and_use() {
         StatusCode::SEE_OTHER
     );
 
-    // a passkey that isn't in the config can't log in
+    // a passkey that isn't registered can't log in
     let mut stranger = Authenticator::new();
     let e = login(&d, &mut stranger).await.unwrap_err();
     assert!(e.contains("login refused"), "{e}");
@@ -391,4 +390,33 @@ async fn setup_token_expires() {
     assert!(r.body.contains("msg setup-url"));
     // `msg setup-url` then issues a fresh one
     assert_ne!(token(&d), t);
+}
+
+#[tokio::test]
+async fn reset_forgets_passkeys_and_sessions() {
+    let d = daemon();
+    let mut auth = Authenticator::new();
+    register(&d, &auth).await;
+    let cookie = login(&d, &mut auth).await.unwrap();
+    assert_eq!(
+        send(&d, get("/", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+
+    let url = d.web.reset_passkeys(&d.db, &d.config()).unwrap();
+    assert!(url.starts_with(&format!("{ORIGIN}/setup#")), "{url}");
+    // logged out, the old passkey is gone, and setup mode is back
+    assert_eq!(
+        send(&d, get("/", Some(&cookie))).await.status,
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        login(&d, &mut auth)
+            .await
+            .unwrap_err()
+            .contains("no passkey")
+    );
+    assert_eq!(send(&d, get("/setup", None)).await.status, StatusCode::OK);
+    // and a new passkey can be registered with the new token
+    register(&d, &Authenticator::new()).await;
 }

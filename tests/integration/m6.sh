@@ -3,8 +3,7 @@
 #
 # Checks PLAN.md M6 "done when": first start → the setup token is in the
 # log → a passkey is registered → login works; every UI action goes
-# through the daemon's control API; config live reload (a bad config is
-# rejected and the old one keeps running).
+# through the daemon's control API; `msg reset-passkeys` starts over.
 #
 # Usage: tests/integration/m6.sh   (KEEP=1 leaves the containers running)
 source "$(dirname "$0")/lib.sh"
@@ -14,11 +13,10 @@ machines laptop
 client_data 1
 
 origin=http://localhost:8484
-write_config() { # extra TOML for [web]
+write_config() {
   cat > "$work/etc/config.toml.new" <<EOT
 [web]
 origin = "$origin"
-$1
 
 [repos.laptop]
 
@@ -30,7 +28,7 @@ schedule = "manual"
 EOT
   mv "$work/etc/config.toml.new" "$work/etc/config.toml"
 }
-write_config ""
+write_config
 
 start_server
 web() { x bc-server curl -s -o /dev/null -w '%{http_code}' "$@"; }
@@ -51,12 +49,9 @@ check "a POST without the right Origin is refused" \
 check "a wrong setup token is refused" \
   test "$(web -X POST -H 'content-type: application/json' -H "origin: $origin" -d '{"token":"nope"}' $origin/setup/options)" = 400
 
-step "register a passkey (software authenticator over HTTP), paste the snippet"
-snippet=$(x bc-server webauthn.py /tmp/pk.json register $origin $origin "$token" "test key")
-check "got a [[web.passkeys]] snippet" grep -q '^\[\[web.passkeys\]\]' <<<"$snippet"
-write_config "$snippet"
-check "the config reloads and setup mode ends" \
-  wait_for 10 sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"setup_mode\":false'"
+step "register a passkey (software authenticator over HTTP)"
+check "registered" sh -c "podman exec bc-server webauthn.py /tmp/pk.json register $origin $origin '$token' 'test key' | grep -q '^registered'"
+check "setup mode ends" grep -q '"setup_mode":false' <<<"$(json status)"
 check "/setup is gone" test "$(web $origin/setup)" = 404
 check "the setup token no longer works" \
   test "$(web -X POST -H 'content-type: application/json' -H "origin: $origin" -d "{\"token\":\"$token\"}" $origin/setup/options)" = 400
@@ -83,15 +78,13 @@ for p in /runs "/runs/$rid" /repos/laptop /passkeys/new; do
 done
 check "the run page shows its log" sh -c "podman exec bc-server curl -s -H 'cookie: $cookie' $origin/runs/$rid | grep -q 'connecting to me@client'"
 
-step "live reload"
-cp "$work/etc/config.toml" "$work/good.toml"
-echo 'this is not toml' > "$work/etc/config.toml.new"; mv "$work/etc/config.toml.new" "$work/etc/config.toml"
-check "a broken config is rejected and reported" \
-  wait_for 10 sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"config_error\":\"'"
-check "the old config keeps running" sh -c "podman exec bc-server curl -s -H 'cookie: $cookie' $origin/ | grep -q 'Config rejected'"
-if msg reload >/dev/null 2>&1; then bad "msg reload accepted a broken config"; else ok "msg reload refuses it"; fi
-cp "$work/good.toml" "$work/etc/config.toml.new"; mv "$work/etc/config.toml.new" "$work/etc/config.toml"
-check "fixing the file clears the error" \
-  wait_for 10 sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"config_error\":null'"
+step "lost passkeys: msg reset-passkeys"
+new=$(msg reset-passkeys)
+check "prints a new setup URL" grep -q "^$origin/setup#" <<<"$new"
+check "setup mode again" grep -q '"setup_mode":true' <<<"$(json status)"
+check "the session is gone" test "$(web -H "cookie: $cookie" $origin/)" = 303
+check "the old passkey can't log in" sh -c "! podman exec bc-server webauthn.py /tmp/pk.json login $origin $origin >/dev/null 2>&1"
+check "a new passkey can be registered" sh -c "podman exec bc-server webauthn.py /tmp/pk2.json register $origin $origin '${new##*#}' 'new key' | grep -q '^registered'"
+check "and log in" sh -c "podman exec bc-server webauthn.py /tmp/pk2.json login $origin $origin | grep -q bc_session="
 
 finish M6

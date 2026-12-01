@@ -8,7 +8,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use minijinja::{Environment, Value, context};
 use serde::Deserialize;
 
-use super::logged_in;
+use super::{has_passkeys, logged_in};
 use crate::daemon::{Daemon, fmt_bytes, fmt_secs, fmt_time, now};
 use crate::ipc::{Request, Response as Reply};
 
@@ -132,7 +132,7 @@ pub async fn login(State(d): State<Arc<Daemon>>, headers: HeaderMap) -> Response
     if logged_in(&d, &headers) {
         return Redirect::to("/").into_response();
     }
-    let setup_mode = d.config().web.passkeys.is_empty();
+    let setup_mode = !has_passkeys(&d.db);
     render(
         "login.html",
         context! { nav => false, setup_mode => setup_mode },
@@ -140,8 +140,8 @@ pub async fn login(State(d): State<Arc<Daemon>>, headers: HeaderMap) -> Response
 }
 
 pub async fn setup(State(d): State<Arc<Daemon>>) -> Response {
-    // While a passkey is configured, /setup doesn't exist.
-    if !d.config().web.passkeys.is_empty() {
+    // While a passkey is registered, /setup doesn't exist.
+    if has_passkeys(&d.db) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     render("setup.html", context! { nav => false })

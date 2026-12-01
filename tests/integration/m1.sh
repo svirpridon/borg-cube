@@ -52,8 +52,8 @@ EOF
 start_server
 v=$(msg version --json)
 check "version --json has the daemon's version and build" grep -q '"version":"0.1.0 (dev)"' <<<"$v"
-check "a CLI from another build gets a clear error" sh -c \
-  "printf '%s\n' '{\"build\":\"0123abc\",\"request\":\"Status\"}' | podman exec -i bc-server socat - UNIX-CONNECT:/run/borg-cube/control.sock | grep -q 'CLI is build 0123abc'"
+check "the socket speaks one line of JSON" sh -c \
+  "printf '%s\n' '\"Status\"' | podman exec -i bc-server socat - UNIX-CONNECT:/run/borg-cube/control.sock | grep -q '^{\"Ok\":{\"Status\"'"
 check "validate --print shows resolved defaults" sh -c "podman exec bc-server borg-cube validate --print | grep -q 'probe_every = \"15m\"'"
 
 step "init repos (msg init)"

@@ -2,7 +2,7 @@
 """A software passkey (ES256) for the integration tests: it talks to the
 web UI over HTTP exactly as a browser's navigator.credentials would.
 
-  webauthn.py STATE register BASE ORIGIN TOKEN NAME   -> prints the snippet
+  webauthn.py STATE register BASE ORIGIN TOKEN NAME   -> prints "registered"
   webauthn.py STATE login BASE ORIGIN                 -> prints the cookie
 """
 import base64, hashlib, json, os, struct, sys, urllib.error, urllib.request
@@ -56,7 +56,7 @@ if cmd == "register":
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                             serialization.NoEncryption()).decode()
     json.dump({"key": pem, "id": b64(cred_id), "count": 0}, open(state_file, "w"))
-    print(r["snippet"], end="")
+    print("registered" if r.get("ok") else r)
 elif cmd == "login":
     base, origin = sys.argv[3:5]
     st = json.load(open(state_file))

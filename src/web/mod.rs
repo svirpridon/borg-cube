@@ -31,6 +31,7 @@ use webauthn_rs::prelude::{
 
 use crate::config::Config;
 use crate::daemon::{Daemon, now};
+use crate::db::Db;
 use crate::ipc::{self, Request};
 use crate::paths;
 
@@ -68,9 +69,10 @@ fn new_setup() -> Setup {
 }
 
 impl WebState {
-    pub fn new(cfg: &Config) -> WebState {
+    /// Setup mode (a fresh token) when no passkey is registered.
+    pub fn new(d: &Db) -> WebState {
         WebState {
-            setup: Mutex::new(cfg.web.passkeys.is_empty().then(new_setup)),
+            setup: Mutex::new((!has_passkeys(d)).then(new_setup)),
             ceremonies: Mutex::default(),
         }
     }
@@ -82,33 +84,19 @@ impl WebState {
     pub fn announce_setup(&self, cfg: &Config) {
         if let Some(s) = &*self.setup.lock().expect("lock") {
             info!(
-                "SETUP: open {} to register a passkey (valid for {} minutes, or until a passkey is in the config)",
+                "SETUP: open {} to register a passkey (valid for {} minutes, or until one is registered)",
                 Self::setup_link(cfg, s),
                 SETUP_TTL / 60
             );
         }
     }
 
-    /// After a reload: a configured passkey ends setup mode; removing all
-    /// of them starts it again with a fresh token.
-    pub fn config_changed(&self, cfg: &Config) {
-        let mut s = self.setup.lock().expect("lock");
-        if !cfg.web.passkeys.is_empty() {
-            if s.take().is_some() {
-                info!("a passkey is configured: setup mode ends");
-            }
-        } else if s.is_none() {
-            *s = Some(new_setup());
-            drop(s);
-            self.announce_setup(cfg);
-        }
-    }
-
     /// `msg setup-url`: the current link, or a fresh one if it expired.
-    pub fn setup_url(&self, cfg: &Config) -> Result<String, String> {
-        if !cfg.web.passkeys.is_empty() {
+    pub fn setup_url(&self, d: &Db, cfg: &Config) -> Result<String, String> {
+        if has_passkeys(d) {
             return Err(
-                "not in setup mode: a passkey is configured (log in, then add more under Passkeys)"
+                "not in setup mode: a passkey is registered (log in to add more, or \
+                 `borg-cube msg reset-passkeys` if they are all lost)"
                     .into(),
             );
         }
@@ -119,8 +107,18 @@ impl WebState {
         Ok(Self::setup_link(cfg, s.as_ref().expect("set")))
     }
 
-    fn setup_token_ok(&self, cfg: &Config, token: &str) -> bool {
-        cfg.web.passkeys.is_empty()
+    /// `msg reset-passkeys`: forget every passkey, end every session, and
+    /// start setup mode with a fresh token.
+    pub fn reset_passkeys(&self, d: &Db, cfg: &Config) -> Result<String, String> {
+        d.reset_passkeys()?;
+        *self.setup.lock().expect("lock") = Some(new_setup());
+        warn!("all passkeys removed: back in setup mode");
+        self.announce_setup(cfg);
+        self.setup_url(d, cfg)
+    }
+
+    fn setup_token_ok(&self, d: &Db, token: &str) -> bool {
+        !has_passkeys(d)
             && self.setup.lock().expect("lock").as_ref().is_some_and(|s| {
                 // Constant time: a timing leak mustn't reveal the token.
                 now() <= s.issued + SETUP_TTL
@@ -149,7 +147,7 @@ impl WebState {
     }
 
     #[cfg(test)]
-    fn expire_setup(&self) {
+    pub(crate) fn expire_setup(&self) {
         if let Some(s) = &mut *self.setup.lock().expect("lock") {
             s.issued = 0;
         }
@@ -304,13 +302,18 @@ fn relying_party(cfg: &Config) -> Result<Webauthn, String> {
     webauthn::relying_party(cfg.web.origin.trim_end_matches('/'))
 }
 
-/// The configured passkeys (the config validation decoded them already).
-fn passkeys(cfg: &Config) -> Vec<(&str, Passkey)> {
-    cfg.web
-        .passkeys
-        .iter()
-        .filter_map(|p| Some((p.name.as_str(), webauthn::decode_passkey(&p.passkey).ok()?)))
-        .collect()
+/// True when at least one passkey is registered (else: setup mode). A
+/// database error counts as registered, so it never opens setup mode.
+pub fn has_passkeys(d: &Db) -> bool {
+    d.has_passkeys().unwrap_or(true)
+}
+
+/// The registered passkeys, by name.
+fn passkeys(d: &Db) -> Result<Vec<(String, Passkey)>, String> {
+    Ok(d.passkeys()?
+        .into_iter()
+        .filter_map(|(name, p)| Some((name, webauthn::decode_passkey(&p).ok()?)))
+        .collect())
 }
 
 /// The browser's options, plus the id its verify request sends back.
@@ -326,10 +329,13 @@ fn create_options(d: &Daemon, name: &str) -> Response {
         Ok(rp) => rp,
         Err(e) => return bad(e),
     };
-    let exclude = passkeys(&cfg)
-        .into_iter()
-        .map(|(_, p)| p.cred_id().clone())
-        .collect();
+    let exclude = match passkeys(&d.db) {
+        Ok(p) => p,
+        Err(e) => return bad(e),
+    }
+    .into_iter()
+    .map(|(_, p)| p.cred_id().clone())
+    .collect();
     // A fresh user handle per passkey: nothing to link them by.
     let user = Uuid::from_bytes(webauthn::random::<16>());
     let label = format!("borg-cube: {}", clean_name(name));
@@ -350,31 +356,37 @@ fn clean_name(n: &str) -> String {
     if s.is_empty() { "passkey".into() } else { s }
 }
 
+/// Verify a new passkey and store it. The first one ends setup mode.
 fn finish_register(d: &Daemon, b: &RegisterBody) -> Response {
     let cfg = d.config();
     let Some(Pending::Register(state)) = d.web.take(&b.ceremony) else {
         return bad(EXPIRED);
     };
-    let result = relying_party(&cfg).and_then(|rp| {
-        rp.finish_passkey_registration(&b.credential, &state)
-            .map_err(|e| format!("registration refused: {e}"))
-    });
-    match result {
-        Ok(pk) => {
+    let result = relying_party(&cfg)
+        .and_then(|rp| {
+            rp.finish_passkey_registration(&b.credential, &state)
+                .map_err(|e| format!("registration refused: {e}"))
+        })
+        .and_then(|pk| {
             let name = clean_name(&b.name);
-            let snippet = format!(
-                "[[web.passkeys]]\nname    = \"{name}\"\npasskey = \"{}\"\n",
-                webauthn::encode_passkey(&pk)
-            );
-            info!(%name, "passkey registered; waiting for it to be added to the config");
-            Json(serde_json::json!({ "snippet": snippet })).into_response()
+            let id = URL_SAFE_NO_PAD.encode(pk.cred_id());
+            d.db.add_passkey(&id, &name, &webauthn::encode_passkey(&pk), now())?;
+            Ok(name)
+        });
+    match result {
+        Ok(name) => {
+            if d.web.setup.lock().expect("lock").take().is_some() {
+                info!("a passkey is registered: setup mode ends");
+            }
+            info!(%name, "passkey registered");
+            Json(serde_json::json!({ "ok": true })).into_response()
         }
         Err(e) => bad(e),
     }
 }
 
 async fn setup_options(State(d): State<Arc<Daemon>>, Json(b): Json<OptionsBody>) -> Response {
-    if !d.web.setup_token_ok(&d.config(), &b.token) {
+    if !d.web.setup_token_ok(&d.db, &b.token) {
         return bad(
             "the setup link is invalid or expired (run `borg-cube msg setup-url` for a new one)",
         );
@@ -383,7 +395,7 @@ async fn setup_options(State(d): State<Arc<Daemon>>, Json(b): Json<OptionsBody>)
 }
 
 async fn setup_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody>) -> Response {
-    if !d.web.setup_token_ok(&d.config(), &b.token) {
+    if !d.web.setup_token_ok(&d.db, &b.token) {
         return bad(
             "the setup link is invalid or expired (run `borg-cube msg setup-url` for a new one)",
         );
@@ -401,10 +413,13 @@ async fn passkey_verify(State(d): State<Arc<Daemon>>, Json(b): Json<RegisterBody
 
 async fn login_options(State(d): State<Arc<Daemon>>) -> Response {
     let cfg = d.config();
-    let keys: Vec<Passkey> = passkeys(&cfg).into_iter().map(|(_, p)| p).collect();
+    let keys: Vec<Passkey> = match passkeys(&d.db) {
+        Ok(p) => p.into_iter().map(|(_, p)| p).collect(),
+        Err(e) => return bad(e),
+    };
     if keys.is_empty() {
         return bad(
-            "no passkey is configured yet: use the setup link from the log (or `borg-cube msg setup-url`)",
+            "no passkey is registered yet: use the setup link from the log (or `borg-cube msg setup-url`)",
         );
     }
     let started = relying_party(&cfg).and_then(|rp| {
@@ -426,13 +441,13 @@ async fn login_verify(State(d): State<Arc<Daemon>>, Json(b): Json<LoginBody>) ->
         let r = relying_party(&cfg)?
             .finish_passkey_authentication(&b.credential, &state)
             .map_err(|e| format!("login refused: {e}"))?;
-        let name = passkeys(&cfg)
+        let name = passkeys(&d.db)?
             .into_iter()
             .find(|(_, p)| p.cred_id() == r.cred_id())
-            .map(|(n, _)| n.to_string())
+            .map(|(n, _)| n)
             .ok_or("unknown passkey")?;
-        // webauthn-rs checks the counter against the config's copy, which
-        // never changes; the one that counts is in SQLite.
+        // webauthn-rs checks the counter against the stored passkey's copy,
+        // which isn't updated; the one that counts is its own column.
         let id = URL_SAFE_NO_PAD.encode(r.cred_id());
         webauthn::check_counter(d.db.passkey_counter(&id)?, r.counter())?;
         d.db.set_passkey_counter(&id, r.counter())?;

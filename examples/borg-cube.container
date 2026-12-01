@@ -18,8 +18,8 @@ ContainerName=borg-cube
 HostName=borg-cube
 PublishPort=127.0.0.1:8484:8484
 Environment=TZ=Europe/Berlin
-# A directory, not the file: editors save by rename, and live reload
-# needs to see the new file.
+# A directory, not the file: editors save by rename, and a single-file
+# bind mount can keep showing the old file. Restart after editing.
 Volume=%h/borg-cube/etc:/etc/borg-cube:ro,Z
 Volume=borg-cube-state:/var/lib/borg-cube
 Volume=%h/borg-cube/repos:/srv/borg:Z

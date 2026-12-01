@@ -12,7 +12,7 @@ services:
     environment:
       TZ: Europe/Berlin
     volumes:
-      - ./etc:/etc/borg-cube:ro   # the directory, so live reload sees edits
+      - ./etc:/etc/borg-cube:ro   # the directory (editors save by rename); restart after edits
       - state:/var/lib/borg-cube
       - ./repos:/srv/borg
     tmpfs:

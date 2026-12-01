@@ -111,13 +111,23 @@ client_data() { # MB per file (3 files)
     echo secret > /home/me/data/root-only && chmod 600 /home/me/data/root-only"
 }
 
+# /srv/borg gets a lost+found, like a mounted ext4 volume, so the daemon
+# creates new repos on its own; EMPTY_REPOS_VOLUME=1 leaves it empty.
 start_server() {
   step "server: borg-cube daemon under tini"
+  local prep="mkdir -p /srv/borg/lost+found"
+  [[ ${EMPTY_REPOS_VOLUME:-} == 1 ]] && prep=true
   podman run -d --name bc-server --hostname borg-cube --network "$net" \
     -v "$bin:/usr/local/bin/borg-cube:ro" \
     -v "$work/etc:/etc/borg-cube:ro" \
     -v "$work/secrets:/run/secrets:ro" \
-    "$img" /sbin/tini -- borg-cube daemon >/dev/null
+    "$img" sh -c "$prep && exec /sbin/tini -- borg-cube daemon" >/dev/null
+  wait_server
+}
+
+# A changed config takes a restart (the daemon reads it once).
+restart_server() {
+  podman restart -t 60 bc-server >/dev/null
   wait_server
 }
 

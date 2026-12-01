@@ -4,6 +4,7 @@
 mod bootstrap;
 mod borg;
 mod cli;
+mod client;
 mod config;
 mod control;
 mod daemon;

@@ -1,6 +1,5 @@
 //! `borg-cube msg …`: the client side of the control socket (PLAN.md
-//! "CLI"). `--json` output is the stable interface; the human-readable
-//! output may change.
+//! "CLI"). `--json` prints the daemon's replies for scripts.
 
 use std::collections::HashSet;
 
@@ -9,10 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 
-use crate::daemon::{BUILD, fmt_bytes, fmt_secs, fmt_time, now};
-use crate::ipc::{
-    Envelope, Event, MountInfo, Reply, Request, Response, RunInfo, RunStatus, Status,
-};
+use crate::daemon::{fmt_bytes, fmt_secs, fmt_time, now};
+use crate::ipc::{Event, MountInfo, Reply, Request, Response, RunInfo, RunKind, RunStatus, Status};
 use crate::paths;
 
 pub const EXIT_FAILED: i32 = 1;
@@ -20,29 +17,21 @@ pub const EXIT_NOT_RUNNING: i32 = 3;
 
 #[derive(Args, Debug)]
 pub struct MsgArgs {
-    /// Print the daemon's replies as JSON (the stable interface).
+    /// Print the daemon's replies as JSON.
     #[arg(long, global = true)]
     json: bool,
-    /// Print the JSON request instead of sending it.
-    #[arg(long, global = true)]
-    print_request: bool,
+    /// For commands that start runs: wait for them to finish; exit 1 if
+    /// any failed.
+    #[arg(short, long, global = true)]
+    wait: bool,
     #[command(subcommand)]
     cmd: MsgCmd,
 }
 
+/// `msg`'s commands: the daemon's requests, plus `log`, whose `-f` is the
+/// CLI's own.
 #[derive(Subcommand, Debug)]
 enum MsgCmd {
-    /// Hosts, targets, repos, running jobs, mounts.
-    Status,
-    /// Run history, newest first.
-    Runs {
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        repo: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: usize,
-    },
     /// A run's log.
     Log {
         run: String,
@@ -50,132 +39,8 @@ enum MsgCmd {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Start a backup session now, for all of the host's repos or one.
-    Run {
-        host: String,
-        repo: Option<String>,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Cancel a running job (a backup cancels the rest of its session), with full teardown.
-    Cancel { run: String },
-    /// A repo's archives, from the index.
-    Archives { repo: String },
-    /// Mounts on clients, and their time left.
-    Mounts,
-    /// Mount a repo (or one archive) on the client; prints the client path.
-    Mount {
-        host: String,
-        /// The repo (default: the host's first).
-        #[arg(long)]
-        repo: Option<String>,
-        archive: Option<String>,
-        /// How long before it unmounts (default: the host's mount_max).
-        #[arg(long = "for", value_name = "DURATION")]
-        duration: Option<String>,
-    },
-    /// End a mount.
-    Unmount {
-        host: String,
-        /// The repo (default: the host's first).
-        #[arg(long)]
-        repo: Option<String>,
-    },
-    /// Add time to a mount (default: the host's mount_max from now).
-    Extend {
-        host: String,
-        /// The repo (default: the host's first).
-        #[arg(long)]
-        repo: Option<String>,
-        #[arg(long = "for", value_name = "DURATION")]
-        duration: Option<String>,
-    },
-    /// Create a repo, or adopt one that's already there (server side; local,
-    /// or over SSH for a remote one). New repos in the config get this
-    /// automatically.
-    Init {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Prune every host's archives in the repo by its retention, then compact.
-    Prune {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Free the space of deleted archives.
-    Compact {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Verify the repo (`borg check`).
-    Check {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Rebuild the archive index from the repo (all repos if none given).
-    Reindex {
-        repo: Option<String>,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Clear a tamper freeze, after a human has looked; the index then follows the repo.
-    Unfreeze {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// `borg break-lock`; refused while borg-cube itself is using the repo.
-    BreakLock {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Restore an archive (or some paths of it) onto the client, into a new
-    /// directory (default `<home>/borg-cube-restore/<repo>-<time>`).
-    Restore {
-        host: String,
-        /// The repo (default: the host's first).
-        #[arg(long)]
-        repo: Option<String>,
-        /// Archive name, id, or unique id prefix.
-        archive: String,
-        /// Paths inside the archive (default: everything).
-        paths: Vec<String>,
-        /// Absolute directory on the client; must be empty or missing.
-        #[arg(long)]
-        to: Option<String>,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Copy a borg 1 repo's archives into this borg 2 repo (`borg2
-    /// transfer`); the repo's `migrate_from` names the borg 1 repo. Safe to
-    /// run again: only what's missing is copied.
-    Migrate {
-        repo: String,
-        #[command(flatten)]
-        wait: Wait,
-    },
-    /// Re-read the config now.
-    Reload,
-    /// Reprint the passkey setup URL (setup mode only).
-    SetupUrl,
-    /// Liveness probe for the container healthcheck; exit 0 or 1.
-    Health,
-    /// The daemon's version and build.
-    Version,
-    /// Stream events until interrupted.
-    EventStream,
-}
-
-#[derive(Args, Debug, Clone, Copy)]
-struct Wait {
-    /// Wait for the run(s) to finish; exit 1 if any failed.
-    #[arg(short, long)]
-    wait: bool,
+    #[command(flatten)]
+    Request(Request),
 }
 
 enum ClientError {
@@ -197,7 +62,7 @@ async fn connect(req: &Request) -> Result<(Conn, Reply), ClientError> {
         ))
     })?;
     let (rd, mut wr) = stream.into_split();
-    let mut line = serde_json::to_string(&envelope(req)).expect("serializable");
+    let mut line = serde_json::to_string(req).expect("serializable");
     line.push('\n');
     wr.write_all(line.as_bytes())
         .await
@@ -212,13 +77,6 @@ async fn connect(req: &Request) -> Result<(Conn, Reply), ClientError> {
     Ok((Conn { lines, _wr: wr }, reply))
 }
 
-fn envelope(req: &Request) -> Envelope {
-    Envelope {
-        build: BUILD.into(),
-        request: req.clone(),
-    }
-}
-
 async fn request(req: &Request) -> Result<Response, ClientError> {
     let (_, reply) = connect(req).await?;
     reply.map_err(ClientError::Other)
@@ -229,108 +87,18 @@ async fn events(conn: &mut Conn) -> Option<Event> {
     serde_json::from_str(&line).ok()
 }
 
-fn to_request(cmd: &MsgCmd) -> (Request, bool) {
-    match cmd {
-        MsgCmd::Status => (Request::Status, false),
-        MsgCmd::Runs { host, repo, limit } => (
-            Request::Runs {
-                host: host.clone(),
-                repo: repo.clone(),
-                limit: Some(*limit),
-            },
-            false,
-        ),
-        MsgCmd::Log { run, .. } => (Request::Log { run: run.clone() }, false),
-        MsgCmd::Run { host, repo, wait } => (
-            Request::Run {
-                host: host.clone(),
-                repo: repo.clone(),
-            },
-            wait.wait,
-        ),
-        MsgCmd::Cancel { run } => (Request::Cancel { run: run.clone() }, false),
-        MsgCmd::Archives { repo } => (Request::Archives { repo: repo.clone() }, false),
-        MsgCmd::Mounts => (Request::Mounts, false),
-        MsgCmd::Mount {
-            host,
-            repo,
-            archive,
-            duration,
-        } => (
-            Request::Mount {
-                host: host.clone(),
-                repo: repo.clone(),
-                archive: archive.clone(),
-                duration: duration.clone(),
-            },
-            false,
-        ),
-        MsgCmd::Unmount { host, repo } => (
-            Request::Unmount {
-                host: host.clone(),
-                repo: repo.clone(),
-            },
-            false,
-        ),
-        MsgCmd::Extend {
-            host,
-            repo,
-            duration,
-        } => (
-            Request::Extend {
-                host: host.clone(),
-                repo: repo.clone(),
-                duration: duration.clone(),
-            },
-            false,
-        ),
-        MsgCmd::Init { repo, wait } => (Request::Init { repo: repo.clone() }, wait.wait),
-        MsgCmd::Prune { repo, wait } => (Request::Prune { repo: repo.clone() }, wait.wait),
-        MsgCmd::Compact { repo, wait } => (Request::Compact { repo: repo.clone() }, wait.wait),
-        MsgCmd::Check { repo, wait } => (Request::Check { repo: repo.clone() }, wait.wait),
-        MsgCmd::Reindex { repo, wait } => (Request::Reindex { repo: repo.clone() }, wait.wait),
-        MsgCmd::Unfreeze { repo, wait } => (Request::Unfreeze { repo: repo.clone() }, wait.wait),
-        MsgCmd::BreakLock { repo, wait } => (Request::BreakLock { repo: repo.clone() }, wait.wait),
-        MsgCmd::Restore {
-            host,
-            repo,
-            archive,
-            paths,
-            to,
-            wait,
-        } => (
-            Request::Restore {
-                host: host.clone(),
-                repo: repo.clone(),
-                archive: archive.clone(),
-                paths: paths.clone(),
-                to: to.clone(),
-            },
-            wait.wait,
-        ),
-        MsgCmd::Migrate { repo, wait } => (Request::Migrate { repo: repo.clone() }, wait.wait),
-        MsgCmd::Reload => (Request::Reload, false),
-        MsgCmd::SetupUrl => (Request::SetupUrl, false),
-        MsgCmd::Health => (Request::Health, false),
-        MsgCmd::Version => (Request::Version, false),
-        MsgCmd::EventStream => (Request::EventStream, false),
-    }
-}
-
 pub async fn main(args: MsgArgs) -> i32 {
-    let (req, wait) = to_request(&args.cmd);
-    if args.print_request {
-        println!(
-            "{}",
-            serde_json::to_string(&envelope(&req)).expect("serializable")
-        );
-        return 0;
-    }
-    let result = match args.cmd {
-        MsgCmd::EventStream => event_stream(args.json).await,
-        MsgCmd::Log { run, follow: true } => follow_log(&run, args.json).await,
-        MsgCmd::Version => version(args.json).await,
-        MsgCmd::Health => match request(&req).await {
+    let req = match args.cmd {
+        MsgCmd::Log { run, follow: true } => {
+            return finish(follow_log(&run, args.json).await, args.json);
+        }
+        MsgCmd::Log { run, follow: false } => Request::Log { run },
+        MsgCmd::Request(r) => r,
+    };
+    let result = match req {
+        Request::EventStream => event_stream(args.json).await,
+        Request::Version => version(args.json).await,
+        Request::Health => match request(&req).await {
             Ok(_) => {
                 if !args.json {
                     println!("healthy");
@@ -343,7 +111,7 @@ pub async fn main(args: MsgArgs) -> i32 {
             }
             Err(e) => Err(e),
         },
-        _ if wait => run_and_wait(&req, args.json).await,
+        _ if args.wait => run_and_wait(&req, args.json).await,
         _ => match request(&req).await {
             Ok(resp) => {
                 if args.json {
@@ -357,6 +125,11 @@ pub async fn main(args: MsgArgs) -> i32 {
             Err(e) => Err(e),
         },
     };
+    finish(result, args.json)
+}
+
+/// The exit code, after printing an error.
+fn finish(result: Result<i32, ClientError>, json: bool) -> i32 {
     match result {
         Ok(code) => code,
         Err(ClientError::NotRunning(e)) => {
@@ -364,7 +137,7 @@ pub async fn main(args: MsgArgs) -> i32 {
             EXIT_NOT_RUNNING
         }
         Err(ClientError::Other(e)) => {
-            if args.json {
+            if json {
                 let err: Reply = Err(e);
                 println!("{}", serde_json::to_string(&err).expect("serializable"));
             } else {
@@ -505,7 +278,7 @@ fn ago(t: u64) -> String {
 }
 
 fn run_line(r: &RunInfo) -> String {
-    let what = if r.kind == "create" {
+    let what = if r.kind == RunKind::Create {
         format!("{}/{}", r.host, r.repo)
     } else {
         format!("{} {}", r.kind, r.repo)
@@ -536,8 +309,6 @@ fn describe(ev: &Event) -> String {
         Event::RunStarted(r) => format!("started  {}", run_line(r)),
         Event::RunFinished(r) => format!("finished {}", run_line(r)),
         Event::LogLine { run, text, .. } => format!("{run}: {text}"),
-        Event::ConfigReloaded => "config reloaded".into(),
-        Event::ConfigRejected { error } => format!("config rejected:\n{error}"),
         Event::ShuttingDown => "daemon shutting down".into(),
         Event::RepoFrozen { repo, reason } => format!("REPO FROZEN {repo}: {reason}"),
         Event::RepoUnfrozen { repo } => format!("repo unfrozen {repo}"),
@@ -573,9 +344,6 @@ fn print_status(s: &Status) {
             ""
         }
     );
-    if let Some(e) = &s.config_error {
-        println!("\nCONFIG REJECTED (running the previous config):\n{e}");
-    }
     if s.setup_mode {
         println!("\nweb UI in setup mode: `borg-cube msg setup-url` prints the URL");
     }

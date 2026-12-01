@@ -1,6 +1,6 @@
 #!/bin/bash
 # M2–M5 integration test: repo jobs, the archive index, the tamper freeze,
-# locks, remote repos, the scheduler, hooks, live reload, health, and
+# locks, remote repos, the scheduler, hooks, a restart with a new host, health, and
 # recovery after a hard kill.
 #
 # Checks PLAN.md "done when" for:
@@ -42,7 +42,6 @@ pre_hook    = ["sh", "-c", "date > /tmp/pre-hook-ran"]
 post_hook   = ["sh", "-c", "date > /tmp/post-hook-ran"]
 $1
 EOF
-  # editors save by rename; so do we (the daemon watches the directory's file)
   mv "$work/etc/config.toml.new" "$work/etc/config.toml"
 }
 write_config ""
@@ -92,7 +91,7 @@ for r in laptop laptop-offsite; do
   check "$r: index matches the repo after prune" index_matches $r
 done
 
-step "live reload: a compromised client (evilborg) joins"
+step "restart with a new host: a compromised client (evilborg)"
 write_config '
 [hosts.evil]
 repos        = ["laptop", "laptop-offsite"]
@@ -101,7 +100,7 @@ borg_command = ["evilborg"]
 sources      = ["/home/me/data/sub"]
 schedule     = "0 0 1 1 *"
 '
-check "config reloaded on save" wait_for 10 sh -c "podman logs bc-server 2>&1 | grep -q 'config reloaded'"
+restart_server
 check "both repos frozen by the tamper check" \
   wait_for 90 sh -c "test \"\$(podman exec bc-server borg-cube msg status --json | grep -o '\"frozen\":{' | wc -l)\" = 2"
 check "idle" wait_idle 120
@@ -117,7 +116,8 @@ n_repo=$(server_borg laptop list --short | wc -l)
 check "the deleted archive stays in the index as evidence ($n_index vs $n_repo)" test "$n_index" -gt "$n_repo"
 msg status | grep -q 'FROZEN' && ok "msg status shows FROZEN" || bad "msg status shows FROZEN"
 
-write_config ""
+write_config ""   # evil goes again
+restart_server
 for r in laptop laptop-offsite; do
   check "unfreeze $r" sh -c "podman exec bc-server borg-cube msg unfreeze $r --wait >/dev/null"
   check "$r: index matches the repo after unfreeze" index_matches $r
@@ -133,7 +133,8 @@ borg_command = ["slowborg"]
 sources      = ["/home/me/slowdata"]
 schedule     = "manual"
 '
-wait_for 10 sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"slow\"'"
+restart_server
+check "slow is configured" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"slow\"'"
 x bc-client sh -c 'mkdir -p /home/me/slowdata && head -c 12000000 /dev/urandom > /home/me/slowdata/a && chown -R me:me /home/me/slowdata'
 cid=$(json run slow | run_ids)
 check "slow create running ($cid)" wait_for_create "$cid"

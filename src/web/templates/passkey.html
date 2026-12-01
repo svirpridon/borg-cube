@@ -3,12 +3,12 @@
 {% block main %}
 <section class="card narrow">
   <h2>Add a passkey</h2>
-  <p>Register another passkey (a backup key, another device). Add the snippet
-  to the config; it works as soon as the file is saved. To remove a passkey,
-  delete its entry from the config.</p>
+  <p>Register another passkey (a backup key, another device). It works as
+  soon as it is registered. To remove passkeys, run
+  <code>borg-cube msg reset-passkeys</code> on the server: it removes all of
+  them and starts setup mode again.</p>
   <label>Name <input id="name" value="passkey" maxlength="40"></label>
   <button id="register">Register a passkey</button>
   <p id="status" class="err-text"></p>
-  <pre id="snippet" hidden></pre>
 </section>
 {% endblock %}
