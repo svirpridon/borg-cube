@@ -181,11 +181,9 @@ pub async fn check_remote_version(repo: &Repo) -> Result<(), String> {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let out = match tokio::time::timeout(std::time::Duration::from_secs(60), out).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("cannot run ssh: {e}")),
-        Err(_) => return Err(format!("ssh to {}: timed out", r.host)),
-    };
+    let out = job::within(std::time::Duration::from_secs(60), out)
+        .await
+        .map_err(|e| format!("ssh to {}: {e}", r.host))?;
     if !out.status.success() && out.status.code() == Some(255) {
         return Err(crate::ssh::explain(
             &String::from_utf8_lossy(&out.stderr),

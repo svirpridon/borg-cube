@@ -12,7 +12,7 @@ use crate::borg;
 use crate::config::{Host, Repo};
 use crate::daemon::Daemon;
 use crate::ipc::RunStatus;
-use crate::job::{Finished, JobError, Reason, STOP_GRACE, Stop};
+use crate::job::{Finished, JobError, Reason, STOP_GRACE, Stop, within};
 use crate::maint;
 use crate::paths;
 use crate::secrets;
@@ -279,29 +279,26 @@ pub async fn wait_job(
 /// Step 6: undo whatever was set up, in reverse. Runs on every exit path.
 pub async fn teardown(d: &Arc<Daemon>, m: &Master, run: &str, undo: Undo) {
     if let Some((remote, local)) = &undo.forward
-        && let Err(e) = tokio::time::timeout(TEARDOWN_STEP, m.cancel_forward(remote, local))
-            .await
-            .unwrap_or_else(|_| Err("timed out".into()))
+        && let Err(e) = within(TEARDOWN_STEP, m.cancel_forward(remote, local)).await
     {
         d.log(run, format!("teardown: cancel forward: {e}"));
     }
     if let Some(dir) = &undo.dir {
-        let r = tokio::time::timeout(
+        let rm = within(
             TEARDOWN_STEP,
             m.run_script(&format!("rm -rf -- {}\n", quote(dir))),
         )
         .await;
-        match r {
-            Ok(Ok(o)) if o.status.success() => {}
-            Ok(Ok(o)) => d.log(
+        match rm {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => d.log(
                 run,
                 format!(
                     "teardown: rm {dir}: {}",
                     String::from_utf8_lossy(&o.stderr).trim()
                 ),
             ),
-            Ok(Err(e)) => d.log(run, format!("teardown: rm {dir}: {e}")),
-            Err(_) => d.log(run, format!("teardown: rm {dir}: timed out")),
+            Err(e) => d.log(run, format!("teardown: rm {dir}: {e}")),
         }
     }
     if let Some(l) = undo.listener {
