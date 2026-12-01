@@ -96,7 +96,8 @@ async fn serve_one(stream: UnixStream, argv: Vec<String>, log: LogFn) {
         let _ = wr.shutdown().await;
     };
     tokio::join!(up, down, stderr);
-    let _ = child.wait().await;
+    let code = child.wait().await.ok().and_then(|s| s.code());
+    log(format!("serve: {}", crate::job::exit_text(code)));
 }
 
 #[cfg(test)]

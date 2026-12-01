@@ -182,11 +182,19 @@ pub async fn within<T, E: std::fmt::Display>(
     }
 }
 
+/// "exit N", or "killed by a signal".
+pub fn exit_text(code: Option<i32>) -> String {
+    match code {
+        Some(c) => format!("exit {c}"),
+        None => "killed by a signal".into(),
+    }
+}
+
 /// "<what> failed (exit N): <borg's last error>".
 pub fn exit_error(what: &str, code: Option<i32>, last_error: Option<&str>) -> String {
     format!(
-        "{what} failed (exit {}){}",
-        code.map(|c| c.to_string()).unwrap_or("signal".into()),
+        "{what} failed ({}){}",
+        exit_text(code),
         last_error.map(|e| format!(": {e}")).unwrap_or_default()
     )
 }

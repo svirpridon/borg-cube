@@ -114,6 +114,9 @@ for f in "$work"/secrets/borg-cube-passphrase-*; do cat "$f"; echo; done | grep 
 for n in "${names[@]}"; do
   check "$n: no passphrase in argv ($(wc -l < "$work/$n.cmdline") samples)" bash -c "! grep -qF -f '$work/passes' '$work/$n.cmdline'"
 done
+podman exec bc-server sh -c 'cat /var/lib/borg-cube/logs/*.log' > "$work/runlogs"
+check "run logs show the commands run" grep -q 'client\$ borg create' "$work/runlogs"
+check "no passphrase in any run log" bash -c "! grep -qF -f '$work/passes' '$work/runlogs'"
 check "watcher saw BORG_PASSPHRASE in the client borg's env" grep -q '^BORG_PASSPHRASE=' "$work/client.environ"
 check "client never saw the offsite hostname" bash -c "! grep -qi offsite '$work/client.environ' '$work/bc-client.cmdline'"
 check "no private key on the client" bash -c "test -z \"\$(podman exec bc-client sh -c 'grep -rl \"PRIVATE KEY\" /home /root /tmp 2>/dev/null')\""
