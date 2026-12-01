@@ -86,6 +86,12 @@ fn exit(code: i32) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::Daemon) {
+        // Rust ignores SIGPIPE, so `borg-cube msg status | head` would panic
+        // in println!. Client commands die quietly instead, like other tools.
+        // SAFETY: called before any threads start.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
