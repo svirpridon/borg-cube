@@ -170,6 +170,18 @@ impl Finished {
     }
 }
 
+/// `fut` with a time limit, as one `Result`: its own error, or "timed out".
+/// (`tokio::time::timeout` alone nests the two.)
+pub async fn within<T, E: std::fmt::Display>(
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err("timed out".into()),
+    }
+}
+
 /// "<what> failed (exit N): <borg's last error>".
 pub fn exit_error(what: &str, code: Option<i32>, last_error: Option<&str>) -> String {
     format!(

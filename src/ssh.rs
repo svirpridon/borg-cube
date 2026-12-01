@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
+use crate::job::within;
 use crate::paths;
 
 #[derive(Debug, Clone)]
@@ -126,11 +127,13 @@ pub async fn probe(t: &Target) -> Result<(), String> {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
-    match tokio::time::timeout(Duration::from_secs(30), out).await {
-        Ok(Ok(o)) if o.status.success() => Ok(()),
-        Ok(Ok(o)) => Err(explain(&String::from_utf8_lossy(&o.stderr), t)),
-        Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
-        Err(_) => Err(format!("ssh to {}: timed out", t.host)),
+    let o = within(Duration::from_secs(30), out)
+        .await
+        .map_err(|e| format!("ssh to {}: {e}", t.host))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(explain(&String::from_utf8_lossy(&o.stderr), t))
     }
 }
 

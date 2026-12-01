@@ -90,15 +90,9 @@ pub async fn session(
         }
         if !host.post_hook.is_empty() {
             let last = &runs[runs.len() - 1].1;
-            let r = tokio::time::timeout(
-                Duration::from_secs(300),
-                hook(&d, &master, last, "post_hook", &host.post_hook),
-            )
-            .await;
-            match r {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(host = %host.name, "{e}"),
-                Err(_) => tracing::warn!(host = %host.name, "post_hook timed out"),
+            let hook = hook(&d, &master, last, "post_hook", &host.post_hook);
+            if let Err(e) = job::within(Duration::from_secs(300), hook).await {
+                tracing::warn!(host = %host.name, "post_hook: {e}");
             }
         }
     }

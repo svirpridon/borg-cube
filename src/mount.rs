@@ -584,19 +584,11 @@ impl Job {
             "ctl-{}-mount-{}-recover",
             self.host.name, self.repo.name
         ));
-        let m = match tokio::time::timeout(
-            Duration::from_secs(30),
-            Master::open(Target::host(&self.host), ctl),
-        )
-        .await
-        {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => {
-                d.log(run, format!("cleanup: {e}"));
-                return;
-            }
-            Err(_) => {
-                d.log(run, "cleanup: timed out connecting");
+        let open = Master::open(Target::host(&self.host), ctl);
+        let m = match job::within(Duration::from_secs(30), open).await {
+            Ok(m) => m,
+            Err(e) => {
+                d.log(run, format!("cleanup: connecting: {e}"));
                 return;
             }
         };
@@ -617,10 +609,9 @@ impl Job {
         if let Some(j) = job_dir {
             s.push_str(&format!("rm -rf -- {}\n", quote(j)));
         }
-        match tokio::time::timeout(Duration::from_secs(60), m.run_script(&s)).await {
-            Ok(Ok(_)) => d.log(run, "cleanup on the client done"),
-            Ok(Err(e)) => d.log(run, format!("cleanup: {e}")),
-            Err(_) => d.log(run, "cleanup: timed out"),
+        match job::within(Duration::from_secs(60), m.run_script(&s)).await {
+            Ok(_) => d.log(run, "cleanup on the client done"),
+            Err(e) => d.log(run, format!("cleanup: {e}")),
         }
         m.close().await;
     }
