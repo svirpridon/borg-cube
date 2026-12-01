@@ -3,7 +3,6 @@
 {% block page %}live{% endblock %}
 {% block main %}
 {% if s.shutting_down %}<p class="banner">The daemon is shutting down.</p>{% endif %}
-{% if s.config_error %}<div class="banner bad"><b>Config rejected</b> (the previous config is still running):<pre>{{ s.config_error }}</pre></div>{% endif %}
 {% for r in frozen %}
 <div class="banner bad">
   <b>Repo {{ r.name }} is frozen</b> since {{ r.frozen.at|time }}: {{ r.frozen.reason }}
@@ -80,7 +79,7 @@
   {% for r in s.repos %}
   <tr>
     <td><a href="/repos/{{ r.name }}">{{ r.name }}</a>{% if r.frozen %} <span class="st bad">frozen</span>{% endif %}</td>
-    <td>{{ r.location }}{% if r.borg_version == 2 %} (borg 2){% endif %}</td>
+    <td>{{ r.location }}</td>
     <td>{{ r.archives }}</td>
     <td>{% if r.last_check %}{% if r.last_check_ok %}<span class="st ok">ok</span>{% else %}<span class="st bad">failed</span>{% endif %} {{ r.last_check|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
     <td>{% if r.busy %}<span class="muted">{{ r.busy }}</span>{% endif %}</td>

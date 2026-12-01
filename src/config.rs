@@ -35,19 +35,6 @@ pub struct Config {
 pub struct Web {
     #[serde(deserialize_with = "de::origin")]
     pub origin: String,
-    #[serde(default)]
-    pub passkeys: Vec<Passkey>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Passkey {
-    #[serde(deserialize_with = "de::non_empty")]
-    pub name: String,
-    /// `webauthn-rs`'s serialized passkey, base64url (the setup page prints
-    /// it).
-    #[serde(deserialize_with = "de::passkey")]
-    pub passkey: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,8 +51,6 @@ pub struct Repo {
         deserialize_with = "de::remote"
     )]
     pub location: RepoLocation,
-    #[serde(default = "one", deserialize_with = "de::borg_version")]
-    pub borg_version: u8,
     #[serde(default = "yes")]
     pub append_only: bool,
     #[serde(default = "compression", deserialize_with = "de::non_empty")]
@@ -74,9 +59,6 @@ pub struct Repo {
     pub retention: Retention,
     #[serde(default = "check_schedule", deserialize_with = "de::cron")]
     pub check_schedule: String,
-    /// A borg 2 repo that takes a borg 1 repo's archives (`msg migrate`):
-    /// it's created from that repo's key material, never as a fresh repo.
-    pub migrate_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,9 +218,6 @@ pub struct Ssh {
 }
 
 // Fallbacks for keys the TOML leaves out.
-fn one() -> u8 {
-    1
-}
 fn yes() -> bool {
     true
 }
@@ -320,13 +299,7 @@ const HOST_DEFAULTS: &[&str] = &[
     "pre_hook",
     "post_hook",
 ];
-const REPO_DEFAULTS: &[&str] = &[
-    "borg_version",
-    "append_only",
-    "compression",
-    "retention",
-    "check_schedule",
-];
+const REPO_DEFAULTS: &[&str] = &["append_only", "compression", "retention", "check_schedule"];
 
 /// Copy each `[defaults]` key into every host or repo table that doesn't
 /// set it (a table value replaces the default as a whole). Returns the
@@ -442,26 +415,6 @@ impl Config {
                 "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly".into(),
             );
         }
-        if let Some(from) = &r.migrate_from {
-            let key = format!("{key}.migrate_from");
-            if r.borg_version != 2 {
-                add(
-                    key.clone(),
-                    "only a borg 2 repo can be migrated into".into(),
-                );
-            }
-            match self.repos.get(from) {
-                None => add(key, format!("{from:?} is not a repo in the config")),
-                Some(f) if f.borg_version != 1 => add(key, format!("{from} must be a borg 1 repo")),
-                Some(f) => {
-                    if matches!(f.location, RepoLocation::Remote(_))
-                        && matches!(r.location, RepoLocation::Remote(_))
-                    {
-                        add(key, "at most one of the two repos can be remote".into());
-                    }
-                }
-            }
-        }
     }
 
     fn check_host(&self, err: &mut Vec<String>, name: &str, h: &Host) {
@@ -483,18 +436,6 @@ impl Config {
                     format!("{r:?} is listed twice"),
                 );
             }
-        }
-        // One borg_command per host, so one borg major version per host.
-        let versions: HashSet<u8> = (h.repos.iter())
-            .filter_map(|r| self.repos.get(r).map(|r| r.borg_version))
-            .collect();
-        if versions.len() > 1 {
-            add(
-                format!("{key}.repos"),
-                "mixes borg 1 and borg 2 repos; a host runs one borg_command, so split it into \
-                 two hosts"
-                    .into(),
-            );
         }
         if h.ssh.host_keys.is_empty() {
             add(format!("{key}.ssh.host_key"), keyscan_hint(&h.ssh.host));
@@ -634,13 +575,6 @@ mod de {
         })
     }
 
-    pub fn borg_version<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-        read(d, |v: u8| {
-            require(v == 1 || v == 2, "must be 1 or 2")?;
-            Ok(v)
-        })
-    }
-
     pub fn remote<'de, D: Deserializer<'de>>(d: D) -> Result<RepoLocation, D::Error> {
         Remote::deserialize(d).map(RepoLocation::Remote)
     }
@@ -661,13 +595,6 @@ mod de {
             )?;
             crate::web::webauthn::relying_party(o.trim_end_matches('/'))?;
             Ok(o)
-        })
-    }
-
-    pub fn passkey<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-        read(d, |p: String| {
-            crate::web::webauthn::decode_passkey(&p)?;
-            Ok(p)
         })
     }
 
@@ -792,7 +719,6 @@ exclude = ["/home/*/Downloads"]
 
         let r = &c.repos["laptop"];
         assert!(r.append_only);
-        assert_eq!(r.borg_version, 1);
         assert_eq!(r.compression, "zstd,6");
         assert_eq!(r.check_schedule, "0 3 * * 0");
         assert_eq!(
@@ -849,59 +775,6 @@ exclude = ["/home/*/Downloads"]
         );
         assert_eq!(c.hosts["laptop"].borg_command, vec!["nice", "borg"]);
         assert_eq!(c.hosts["laptop"].schedule, "0 */6 * * *");
-    }
-
-    #[test]
-    fn a_host_uses_one_borg_version() {
-        let e = parse(
-            r#"
-[web]
-origin = "https://b.example.com"
-[repos.a]
-[repos.b]
-borg_version = 2
-[hosts.h]
-repos   = ["a", "b"]
-ssh     = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
-sources = ["/home"]
-"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(e.contains("mixes borg 1 and borg 2"), "{e}");
-    }
-
-    #[test]
-    fn migrate_from() {
-        let base = r#"
-[web]
-origin = "https://b.example.com"
-[repos.old]
-[repos.new]
-borg_version = 2
-migrate_from = "old"
-"#;
-        let c = parse(base).unwrap();
-        assert_eq!(c.repos["new"].migrate_from.as_deref(), Some("old"));
-        assert_eq!(c.repos["old"].migrate_from, None);
-
-        let e = parse(&base.replace("migrate_from = \"old\"", "migrate_from = \"nope\""))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("repos.new.migrate_from: \"nope\" is not a repo"),
-            "{e}"
-        );
-
-        let e = parse(&base.replace("[repos.old]", "[repos.old]\nborg_version = 2"))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("old must be a borg 1 repo"), "{e}");
-
-        let e = parse(&base.replace("borg_version = 2\n", ""))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("only a borg 2 repo can be migrated into"), "{e}");
     }
 
     #[test]
@@ -1007,8 +880,6 @@ schedules = { z = "0 3 * * *" }
             "sources = [\"/home\"]\nmount_max = \"soon\"",
         );
         assert!(e.starts_with("hosts.laptop.mount_max: \"soon\""), "{e}");
-        let e = bad("[repos.laptop]", "[repos.laptop]\nborg_version = 3");
-        assert_eq!(e, "repos.laptop.borg_version: must be 1 or 2");
     }
 
     #[test]

@@ -25,11 +25,17 @@ schedules   = { b = "manual" }    # …but b only on request
 probe_every = "5s"
 EOT
 
-start_server
+EMPTY_REPOS_VOLUME=1 start_server
 json() { msg "$@" --json; }
 
+step "an empty repos volume (a disk that didn't mount) gets no new repos"
+check "the inits refuse" wait_for 60 sh -c "podman exec bc-server borg-cube msg runs --json | grep -q '\"repo\":\"a\",\"kind\":\"init\"[^}]*may not be mounted'"
+check "nothing was created" sh -c "! podman exec bc-server test -e /srv/borg/a"
+
 step "new repos are created automatically"
-check "a and b are created on start, without msg init" \
+x bc-server mkdir -p /srv/borg/lost+found
+restart_server
+check "after a restart, a and b are created, without msg init" \
   wait_for 60 sh -c "podman exec bc-server sh -c 'test -f /srv/borg/a/config && test -f /srv/borg/b/config'"
 check "as init runs" sh -c "podman exec bc-server borg-cube msg runs --json | grep -q '\"repo\":\"b\",\"kind\":\"init\"'"
 
@@ -41,14 +47,11 @@ check "but not h → b (manual)" sh -c "! podman exec bc-server borg-cube msg ru
 check "status: b is not due" grep -q '"repo":"b","last_success":null,"running":null,"last_attempt":null,"last_error":null,"due":false' <<<"$(json status)"
 check "msg run h b still works" sh -c 'podman exec bc-server borg-cube msg run h b --wait >/dev/null 2>&1; true'
 
-step "a known repo that goes missing is not created again"
+step "a repo that goes missing"
 check "idle" wait_idle 60
 x bc-server rm -rf /srv/borg/b
-msg reload >/dev/null
-sleep 3
-check "a reload doesn't recreate it" sh -c "! podman exec bc-server test -e /srv/borg/b"
 msg run h b --wait >/dev/null 2>&1 || true
-check "its backup fails, saying why" sh -c "podman exec bc-server borg-cube msg runs --json | grep -q 'b existed before but is missing'"
+check "its backup fails, saying why" sh -c "podman exec bc-server borg-cube msg runs --json | grep -q 'run .borg-cube msg init b.'"
 check "msg init makes a new one on purpose" \
   sh -c "podman exec bc-server borg-cube msg init b --wait >/dev/null && podman exec bc-server test -f /srv/borg/b/config"
 

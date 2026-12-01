@@ -23,7 +23,7 @@ fi
 size=$(podman image inspect "$prod" --format '{{.Size}}')
 ok "$prod: $((size / 1000000)) MB"
 check "the image has a HEALTHCHECK" sh -c "podman image inspect $prod --format '{{json .Config.Healthcheck}}' | grep -q 'msg\",\"health'"
-check "borg 1 and borg 2 in the image" sh -c "podman run --rm --entrypoint sh $prod -c 'borg --version && borg2 --version' >/dev/null"
+check "borg 1.4 in the image" sh -c "podman run --rm --entrypoint borg $prod --version | grep -q '^borg 1\.4'"
 
 machines laptop
 client_data 1

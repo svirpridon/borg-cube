@@ -1,5 +1,5 @@
 //! The daemon: config, runs and their logs, events, repo jobs, startup
-//! recovery, signals, live reload and graceful shutdown (PLAN.md
+//! recovery, signals and graceful shutdown (PLAN.md
 //! "Shutdown, restart and health").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UnixListener;
@@ -16,11 +16,11 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-use crate::config::{self, Config, Host, RepoLocation};
+use crate::config::{self, Config, Host, Repo, RepoLocation};
 use crate::db::{Db, TargetState};
 use crate::hostkeys;
 use crate::ipc::{
-    Event, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunStatus, Status,
+    Event, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunKind, RunStatus, Status,
     TargetStatus,
 };
 use crate::job::{Finished, Reason, Stop};
@@ -30,12 +30,15 @@ use crate::{control, mount, paths, runner, sched, secrets, web};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The git commit the binary was built from (`BORG_CUBE_GIT_SHA` at build
-/// time; the image build sets it), else "dev". The CLI and the daemon must
-/// match: see `control`.
+/// time; the image build sets it), else "dev". Shown by `msg version`.
 pub const BUILD: &str = match option_env!("BORG_CUBE_GIT_SHA") {
     Some(s) if !s.is_empty() => s,
     _ => "dev",
 };
+
+/// The run id for work that belongs to no run (startup housekeeping): its
+/// log lines go to the daemon log.
+pub const NO_RUN: &str = "";
 
 /// How long a graceful shutdown may take before the daemon exits anyway.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(45);
@@ -104,12 +107,12 @@ struct State {
     /// Hosts with a backup session running.
     sessions: HashSet<String>,
     seq: u64,
-    config_error: Option<String>,
     hosts: HashMap<String, HostSched>,
 }
 
 pub struct Daemon {
-    cfg: RwLock<Arc<Config>>,
+    /// Read once at startup; a changed config takes a restart.
+    cfg: Arc<Config>,
     pub db: Db,
     pub locks: Locks,
     pub mounts: mount::Mounts,
@@ -120,7 +123,7 @@ pub struct Daemon {
     /// When the scheduler will look at what's due next, at the latest
     /// (the health check watches it).
     pub sched_next: AtomicU64,
-    /// Wakes the scheduler early (after a config reload).
+    /// Wakes the scheduler early (a probe or session ended).
     pub sched_wake: Notify,
     pub web: web::WebState,
 }
@@ -128,9 +131,14 @@ pub struct Daemon {
 impl Daemon {
     pub(crate) fn new(cfg: Config, db: Db) -> Arc<Daemon> {
         let seq = db.run_count().unwrap_or(0);
+        for repo in cfg.repos.keys() {
+            if let Err(e) = db.add_repo(repo, now()) {
+                warn!("{e}");
+            }
+        }
         Arc::new(Daemon {
-            web: web::WebState::new(&cfg),
-            cfg: RwLock::new(Arc::new(cfg)),
+            web: web::WebState::new(&db),
+            cfg: Arc::new(cfg),
             db,
             locks: Locks::default(),
             mounts: mount::Mounts::default(),
@@ -146,14 +154,8 @@ impl Daemon {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_config(&self, cfg: Config) {
-        self.web.config_changed(&cfg);
-        *self.cfg.write().expect("lock") = Arc::new(cfg);
-    }
-
     pub fn config(&self) -> Arc<Config> {
-        self.cfg.read().expect("lock").clone()
+        self.cfg.clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -173,7 +175,7 @@ impl Daemon {
     }
 
     /// Run a task that daemon shutdown waits for.
-    pub fn spawn_task(self: Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
+    pub fn spawn_task(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
         self.tasks.lock().expect("lock").spawn(f);
     }
 
@@ -182,7 +184,6 @@ impl Daemon {
         let now = now();
         let targets = self.db.target_states().unwrap_or_default();
         let st = self.state.lock().expect("lock");
-        let config_error = st.config_error.clone();
         let running: Vec<RunInfo> = st.live.values().map(|l| l.info.clone()).collect();
         let hosts = cfg
             .hosts
@@ -204,14 +205,13 @@ impl Daemon {
             .repos
             .values()
             .map(|r| {
-                let rs = self.db.repo_state(&r.name, now).unwrap_or_default();
+                let rs = self.db.repo_state(&r.name).unwrap_or_default();
                 RepoStatus {
                     name: r.name.clone(),
                     location: match &r.location {
                         RepoLocation::Local { .. } => "local".into(),
                         RepoLocation::Remote(x) => format!("remote {}@{}", x.user, x.host),
                     },
-                    borg_version: r.borg_version,
                     archives: self.db.archive_count(&r.name).unwrap_or(0),
                     frozen: rs.frozen,
                     busy: self.locks.holder(&r.name),
@@ -224,12 +224,11 @@ impl Daemon {
         Status {
             version: VERSION.into(),
             shutting_down: self.is_shutting_down(),
-            config_error,
             hosts,
             repos,
             running,
             mounts: self.mounts.list(),
-            setup_mode: cfg.web.passkeys.is_empty(),
+            setup_mode: !web::has_passkeys(&self.db),
         }
     }
 
@@ -240,9 +239,12 @@ impl Daemon {
         st: &mut State,
         host: &str,
         repo: &str,
-        kind: &str,
+        kind: RunKind,
         cancel: Arc<watch::Sender<bool>>,
     ) -> Result<RunInfo, String> {
+        if self.is_shutting_down() {
+            return Err("the daemon is shutting down".into());
+        }
         st.seq += 1;
         let started = now();
         let id = format!("{started}-{:03}", st.seq % 1000);
@@ -252,7 +254,7 @@ impl Daemon {
             id: id.clone(),
             host: host.into(),
             repo: repo.into(),
-            kind: kind.into(),
+            kind,
             started,
             ended: None,
             status: RunStatus::Queued,
@@ -272,11 +274,11 @@ impl Daemon {
         Ok(run)
     }
 
-    /// Append a line to a run's log file and send it as an event. An empty
-    /// run id (startup housekeeping) logs to the daemon log instead.
+    /// Append a line to a run's log file and send it as an event.
+    /// `NO_RUN` (startup housekeeping) logs to the daemon log instead.
     pub fn log(&self, run: &str, text: impl Into<String>) {
         let text = text.into();
-        if run.is_empty() {
+        if run == NO_RUN {
             info!("{text}");
             return;
         }
@@ -301,7 +303,7 @@ impl Daemon {
         });
     }
 
-    pub fn mark_running(&self, run: &str) {
+    fn mark_running(&self, run: &str) {
         let info = {
             let mut st = self.state.lock().expect("lock");
             let Some(l) = st.live.get_mut(run) else {
@@ -335,7 +337,7 @@ impl Daemon {
         if let Err(e) = self.db.save_run(&info) {
             error!("{e}");
         }
-        if info.kind == "create" {
+        if info.kind == RunKind::Create {
             let at = info.ended.unwrap_or(0);
             if let Err(e) = self.db.record_attempt(
                 &info.host,
@@ -351,7 +353,8 @@ impl Daemon {
         self.emit(Event::RunFinished(info));
     }
 
-    /// Take the repo for a job, saying in the run's log if it has to wait.
+    /// Take the repo for a job, saying in the run's log if it has to wait;
+    /// the run is running from then on.
     pub async fn lock_repo(
         &self,
         repo: &str,
@@ -359,16 +362,18 @@ impl Daemon {
         run: &str,
         stop: &mut Stop,
     ) -> Result<RepoGuard, Reason> {
-        match self.locks.try_acquire(repo, what) {
-            Ok(g) => Ok(g),
+        let g = match self.locks.try_acquire(repo, what) {
+            Ok(g) => g,
             Err(holder) => {
                 self.log(run, format!("waiting for repo {repo} (busy: {holder})"));
-                stop.or_stop(self.locks.acquire(repo, what)).await
+                stop.or_stop(self.locks.acquire(repo, what)).await?
             }
-        }
+        };
+        self.mark_running(run);
+        Ok(g)
     }
 
-    pub fn has_live_job(&self, kind: &str, repo: &str) -> bool {
+    pub fn has_live_job(&self, kind: RunKind, repo: &str) -> bool {
         self.state
             .lock()
             .expect("lock")
@@ -471,7 +476,7 @@ impl Daemon {
             Request::Health => self.health().map(|_| Response::Handled),
             Request::Runs { host, repo, limit } => self
                 .db
-                .runs(host.as_deref(), repo.as_deref(), limit.unwrap_or(50))
+                .runs(host.as_deref(), repo.as_deref(), limit.unwrap_or(20))
                 .map(Response::Runs),
             Request::Log { run } => {
                 if self.db.run(&run)?.is_none() {
@@ -498,7 +503,6 @@ impl Daemon {
                     },
                 }
             }
-            Request::Reload => self.reload().map(|_| Response::Handled),
             Request::EventStream => Err("EventStream is handled by the connection".into()),
             Request::Archives { repo } => {
                 if !self.config().repos.contains_key(&repo) {
@@ -525,7 +529,7 @@ impl Daemon {
                 Ok(Response::Started { runs })
             }
             Request::Unfreeze { repo } => {
-                if self.db.repo_state(&repo, now())?.frozen.is_none() {
+                if self.db.repo_state(&repo)?.frozen.is_none() {
                     return Err(format!("repo {repo} is not frozen"));
                 }
                 self.repo_op(&repo, Op::Unfreeze)
@@ -545,14 +549,14 @@ impl Daemon {
                 archive,
                 duration,
             } => {
-                let repo = self.host_repo(&host, repo)?;
-                mount::start(self, &host, &repo, archive, duration.as_deref())
+                let (h, r) = self.target(&host, repo.as_deref())?;
+                mount::start(self, h, r, archive, duration.as_deref())
                     .await
                     .map(Response::Mounted)
             }
             Request::Unmount { host, repo } => {
-                let repo = self.host_repo(&host, repo)?;
-                mount::unmount(self, &host, &repo)
+                let (h, r) = self.target(&host, repo.as_deref())?;
+                mount::unmount(self, &h.name, &r.name)
                     .await
                     .map(|_| Response::Handled)
             }
@@ -561,8 +565,8 @@ impl Daemon {
                 repo,
                 duration,
             } => {
-                let repo = self.host_repo(&host, repo)?;
-                mount::extend(self, &host, &repo, duration.as_deref()).map(Response::Mounted)
+                let (h, r) = self.target(&host, repo.as_deref())?;
+                mount::extend(self, &h.name, &r.name, duration.as_deref()).map(Response::Mounted)
             }
             Request::Restore {
                 host,
@@ -571,61 +575,66 @@ impl Daemon {
                 paths,
                 to,
             } => {
-                let repo = self.host_repo(&host, repo)?;
-                crate::restore::start(self, &host, &repo, &archive, paths, to)
+                let (h, r) = self.target(&host, repo.as_deref())?;
+                crate::restore::start(self, h, r, &archive, paths, to)
                     .map(|run| Response::Started { runs: vec![run] })
-            }
-            Request::Migrate { repo } => {
-                let cfg = self.config();
-                let Some(t) = cfg.repos.get(&repo) else {
-                    return Err(format!("no repo {repo:?} in the config"));
-                };
-                // The config validation checked the pair (borg 1 into
-                // borg 2, at most one remote).
-                let Some(from) = t.migrate_from.clone() else {
-                    return Err(format!(
-                        "repo {repo} has no migrate_from: add `migrate_from = \"<borg 1 repo>\"` \
-                         to [repos.{repo}] (before the repo is created, so it's made from that \
-                         repo's key material)"
-                    ));
-                };
-                self.repo_op(&repo, Op::Migrate { from })
             }
             Request::SetupUrl => self
                 .web
-                .setup_url(&self.config())
+                .setup_url(&self.db, &self.config())
+                .map(|url| Response::SetupUrl { url }),
+            Request::ResetPasskeys => self
+                .web
+                .reset_passkeys(&self.db, &self.config())
                 .map(|url| Response::SetupUrl { url }),
         }
     }
 
-    /// Record a new run (queued) and return its id and cancel switch.
-    pub fn start_run(
-        &self,
+    /// Record a new run (queued) and start its job, as a task shutdown
+    /// waits for; the job's result finishes the run. Returns the run id.
+    pub fn spawn_run<F, Fut>(
+        self: &Arc<Self>,
         host: &str,
         repo: &str,
-        kind: &str,
-    ) -> Result<(String, watch::Receiver<bool>), String> {
+        kind: RunKind,
+        job: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(Arc<Daemon>, String, Stop) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Finished> + Send + 'static,
+    {
         let (tx, rx) = watch::channel(false);
-        let mut st = self.state.lock().expect("lock");
-        let run = self.new_run(&mut st, host, repo, kind, Arc::new(tx))?;
-        Ok((run.id, rx))
+        let id = {
+            let mut st = self.state.lock().expect("lock");
+            self.new_run(&mut st, host, repo, kind, Arc::new(tx))?.id
+        };
+        let (d, run) = (self.clone(), id.clone());
+        self.spawn_task(async move {
+            let stop = Stop::new(rx, d.shutdown_signal());
+            let f = job(d.clone(), run.clone(), stop).await;
+            d.finish(&run, f);
+        });
+        Ok(id)
     }
 
-    /// The repo a host command means: the one given, or the host's first
-    /// (its main one; usually the local repo).
-    fn host_repo(&self, host: &str, repo: Option<String>) -> Result<String, String> {
-        if let Some(r) = repo {
-            return Ok(r);
-        }
+    /// A host command's host and repo: the repo given (it must be one of
+    /// the host's), or the host's first (its main one; usually local).
+    pub fn target(&self, host: &str, repo: Option<&str>) -> Result<(Host, Repo), String> {
         let cfg = self.config();
-        let h = cfg
-            .hosts
-            .get(host)
-            .ok_or_else(|| format!("no host {host:?} in the config"))?;
-        h.repos
-            .first()
-            .cloned()
-            .ok_or_else(|| format!("{host} has no repos"))
+        let h = (cfg.hosts.get(host)).ok_or_else(|| format!("no host {host:?} in the config"))?;
+        let repo = match repo {
+            Some(r) if h.repos.iter().any(|x| x == r) => r,
+            Some(r) => return Err(format!("host {host} has no repo {r:?}")),
+            None => h
+                .repos
+                .first()
+                .ok_or_else(|| format!("{host} has no repos"))?,
+        };
+        let r = cfg
+            .repos
+            .get(repo)
+            .expect("validated: a host's repos exist");
+        Ok((h.clone(), r.clone()))
     }
 
     fn repo_op(self: &Arc<Self>, repo: &str, op: Op) -> Reply {
@@ -635,31 +644,17 @@ impl Daemon {
 
     /// Queue a server-side repo job; it runs once the repo is free.
     pub fn start_repo_op(self: &Arc<Self>, repo: &str, op: Op) -> Result<String, String> {
-        if self.is_shutting_down() {
-            return Err("the daemon is shutting down".into());
-        }
         let cfg = self.config();
-        if !cfg.repos.contains_key(repo) {
+        let Some(r) = cfg.repos.get(repo).cloned() else {
             return Err(format!("no repo {repo:?} in the config"));
-        }
-        let (tx, rx) = watch::channel(false);
+        };
         let host = match &op {
             Op::Prune { hosts } if hosts.len() == 1 => hosts[0].clone(),
             _ => String::new(),
         };
-        let run = {
-            let mut st = self.state.lock().expect("lock");
-            self.new_run(&mut st, &host, repo, op.kind(), Arc::new(tx))?
-        };
-        let d = self.clone();
-        let id = run.id.clone();
-        let repo = repo.to_string();
-        self.clone().spawn_task(async move {
-            let mut stop = Stop::new(rx, d.shutdown_signal());
-            let f = maint::execute(&d, &cfg, &repo, op, &id, &mut stop).await;
-            d.finish(&id, f);
-        });
-        Ok(run.id)
+        self.spawn_run(&host, repo, op.kind(), async move |d, run, mut stop| {
+            maint::execute(&d, &r, op, &run, &mut stop).await
+        })
     }
 
     /// Start a backup session for `host`: all its repos, or the given ones,
@@ -669,9 +664,6 @@ impl Daemon {
         host: &str,
         only: Option<Vec<String>>,
     ) -> Result<Vec<String>, String> {
-        if self.is_shutting_down() {
-            return Err("the daemon is shutting down".into());
-        }
         let cfg = self.config();
         let h = cfg
             .hosts
@@ -701,7 +693,7 @@ impl Daemon {
             }
             let mut runs = Vec::new();
             for r in &repos {
-                runs.push(self.new_run(&mut st, host, r, "create", tx.clone())?);
+                runs.push(self.new_run(&mut st, host, r, RunKind::Create, tx.clone())?);
             }
             st.sessions.insert(host.into());
             runs
@@ -712,7 +704,7 @@ impl Daemon {
         let d = self.clone();
         let pairs: Vec<(String, String)> = runs.into_iter().map(|r| (r.repo, r.id)).collect();
         let host_name = host.to_string();
-        self.clone().spawn_task(async move {
+        self.spawn_task(async move {
             let stop = Stop::new(rx, d.shutdown_signal());
             let succeeded = runner::session(d.clone(), cfg, h, pairs, stop).await;
             d.state.lock().expect("lock").sessions.remove(&host_name);
@@ -734,72 +726,16 @@ impl Daemon {
         Ok(ids)
     }
 
-    /// Create the repos borg-cube has never seen exist (new config
-    /// entries); an `init` adopts a repo that's already there. A repo that
-    /// existed before and is missing now is not created again (see
-    /// `maint::Op::AutoInit`).
+    /// At startup, queue an init for every repo: it adopts a repo that's
+    /// already there; see `maint::Op::AutoInit` for when it won't create
+    /// one.
     pub fn auto_init(self: &Arc<Self>) {
-        let cfg = self.config();
-        let exists = |name: &str| match self.db.repo_state(name, now()) {
-            Ok(s) => Some(s.exists_since.is_some()),
-            Err(e) => {
-                warn!("{e}");
-                None
-            }
-        };
-        for (name, repo) in &cfg.repos {
-            if exists(name) != Some(false) {
-                continue;
-            }
-            // Made from its borg 1 repo's key material, so that one comes
-            // first; a successful init runs this again.
-            if let Some(from) = &repo.migrate_from
-                && exists(from) != Some(true)
-            {
-                continue;
-            }
-            if self.has_live_job("init", name) {
-                continue;
-            }
+        for name in self.config().repos.keys() {
             match self.start_repo_op(name, maint::Op::AutoInit) {
-                Ok(run) => info!(repo = %name, %run, "new repo in the config: creating it"),
-                Err(e) => warn!(repo = %name, "cannot queue its init: {e}"),
-            }
-        }
-    }
-
-    /// Re-read the config. An invalid one is rejected and the running
-    /// config stays in effect.
-    pub fn reload(self: &Arc<Self>) -> Result<(), String> {
-        let result = config::load(&paths::config_file())
-            .map_err(|e| e.to_string())
-            .and_then(|cfg| {
-                let missing = secrets::missing(&cfg);
-                if missing.is_empty() {
-                    Ok(cfg)
-                } else {
-                    Err(missing.join("\n"))
+                Ok(run) => {
+                    info!(repo = %name, %run, "checking the repo exists (creating it if new)")
                 }
-            })
-            .and_then(|cfg| write_known_hosts(&cfg).map(|_| cfg));
-        match result {
-            Ok(cfg) => {
-                self.web.config_changed(&cfg);
-                *self.cfg.write().expect("lock") = Arc::new(cfg);
-                self.state.lock().expect("lock").config_error = None;
-                info!("config reloaded");
-                self.emit(Event::ConfigReloaded);
-                self.auto_init();
-                self.sched_wake.notify_one();
-                Ok(())
-            }
-            Err(e) => {
-                error!("config rejected, keeping the running config:\n{e}");
-                self.state.lock().expect("lock").config_error = Some(e.clone());
-                self.emit(Event::ConfigRejected { error: e.clone() });
-                Err(format!(
-                    "config rejected (the running config stays in effect):\n{e}"
-                ))
+                Err(e) => warn!(repo = %name, "cannot queue its init: {e}"),
             }
         }
     }
@@ -861,7 +797,7 @@ fn target_status(
             .find(|r| {
                 r.host == h.name
                     && r.repo == repo
-                    && r.kind == "create"
+                    && r.kind == RunKind::Create
                     && r.status == RunStatus::Running
             })
             .map(|r| r.id.clone()),
@@ -871,30 +807,6 @@ fn target_status(
 fn write_known_hosts(cfg: &Config) -> Result<(), String> {
     let p = paths::known_hosts();
     std::fs::write(&p, hostkeys::known_hosts(cfg)).map_err(|e| format!("{}: {e}", p.display()))
-}
-
-fn config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(paths::config_file())
-        .and_then(|m| m.modified())
-        .ok()
-}
-
-/// Reload when the config file is saved (PLAN.md "Config live reload").
-async fn watch_config(d: Arc<Daemon>) {
-    let mut last = config_mtime();
-    let mut shutdown = d.shutdown_signal();
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = shutdown.changed() => return,
-        }
-        let m = config_mtime();
-        if m.is_some() && m != last {
-            last = m;
-            info!("config file changed: reloading");
-            let _ = d.reload();
-        }
-    }
 }
 
 /// Before the daemon starts: the runtime dir, known_hosts,
@@ -959,7 +871,6 @@ pub async fn run() -> i32 {
     };
     d.auto_init();
     let sched = tokio::spawn(sched::run(d.clone()));
-    let watcher = tokio::spawn(watch_config(d.clone()));
     info!(
         version = VERSION,
         build = BUILD,
@@ -970,25 +881,20 @@ pub async fn run() -> i32 {
     );
     d.web.announce_setup(&d.config());
 
-    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+    let (Ok(mut term), Ok(mut int)) = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
-        signal(SignalKind::hangup()),
     ) else {
         error!("cannot install signal handlers");
         return 1;
     };
-    loop {
-        tokio::select! {
-            _ = term.recv() => { info!("SIGTERM"); break }
-            _ = int.recv() => { info!("SIGINT"); break }
-            _ = hup.recv() => { info!("SIGHUP: reloading config"); let _ = d.reload(); }
-        }
+    tokio::select! {
+        _ = term.recv() => info!("SIGTERM"),
+        _ = int.recv() => info!("SIGINT"),
     }
 
     d.shutdown().await;
     sched.abort();
-    watcher.abort();
     web.abort();
     control.abort();
     let _ = std::fs::remove_file(paths::control_socket());

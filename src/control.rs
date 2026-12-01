@@ -8,8 +8,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 
-use crate::daemon::{BUILD, Daemon};
-use crate::ipc::{Envelope, Event, Reply, Request, Response};
+use crate::daemon::Daemon;
+use crate::ipc::{Event, Reply, Request, Response};
 
 const MAX_REQUEST: u64 = 1 << 20;
 
@@ -81,37 +81,6 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let _ = write_line(&mut wr, &reply).await;
 }
 
-/// The request, if it comes from this very build. The build is looked at
-/// first, so another build gets a clear error even if its requests differ.
 fn parse(line: &str) -> Result<Request, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| format!("bad request: {e}"))?;
-    let build = v.get("build").and_then(|b| b.as_str()).unwrap_or("unknown");
-    if build != BUILD {
-        return Err(format!(
-            "this borg-cube CLI is build {build} but the daemon is build {BUILD}: run the CLI \
-             in the daemon's container (`podman exec borg-cube borg-cube msg …`), or restart \
-             the container after upgrading"
-        ));
-    }
-    serde_json::from_value::<Envelope>(v)
-        .map(|e| e.request)
-        .map_err(|e| format!("bad request: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn another_build_is_refused() {
-        let ok = format!(r#"{{"build":"{BUILD}","request":"Status"}}"#);
-        assert_eq!(parse(&ok), Ok(Request::Status));
-        let e = parse(r#"{"build":"0123abc","request":{"Whatever":{}}}"#).unwrap_err();
-        assert!(
-            e.contains("CLI is build 0123abc but the daemon is build"),
-            "{e}"
-        );
-        assert!(parse(r#""Status""#).unwrap_err().contains("build unknown"));
-    }
+    serde_json::from_str(line).map_err(|e| format!("bad request: {e}"))
 }

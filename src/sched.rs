@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Host, WakeOnLan};
 use crate::daemon::{Daemon, now};
+use crate::ipc::RunKind;
 use crate::maint::Op;
 use crate::ssh::{self, Target};
 
@@ -66,7 +67,7 @@ pub fn check_due(schedule: &str, now: u64, last_check: Option<u64>, first_seen: 
 }
 
 /// The scheduler loop: start what's due, then sleep until the next thing
-/// that will be (a cron fire, a probe), or until woken (a config reload, a
+/// that will be (a cron fire, a probe), or until woken (a
 /// probe or session ending). Returns at shutdown.
 pub async fn run(d: Arc<Daemon>) {
     let mut shutdown = d.shutdown_signal();
@@ -112,9 +113,10 @@ fn tick(d: &Arc<Daemon>) -> u64 {
             continue;
         }
         debug!(host = %host.name, ?due, "due; probing");
-        let d = d.clone();
+        let dd = d.clone();
         let host = host.clone();
-        d.clone().spawn_task(async move {
+        d.spawn_task(async move {
+            let d = dd;
             let reachable = probe_with_wake(&host).await;
             d.probe_done(&host.name, reachable.clone().err());
             match reachable {
@@ -129,14 +131,14 @@ fn tick(d: &Arc<Daemon>) -> u64 {
     }
 
     for repo in cfg.repos.values() {
-        let Ok(st) = d.db.repo_state(&repo.name, now) else {
+        let Ok(st) = d.db.repo_state(&repo.name) else {
             continue;
         };
         if !check_due(&repo.check_schedule, now, st.last_check, st.first_seen) {
             at(next_fire(&repo.check_schedule, now));
             continue;
         }
-        if st.frozen.is_some() || d.has_live_job("check", &repo.name) {
+        if st.frozen.is_some() || d.has_live_job(RunKind::Check, &repo.name) {
             continue;
         }
         info!(repo = %repo.name, "check due");

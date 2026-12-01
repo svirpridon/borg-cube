@@ -13,36 +13,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::config::{Repo, RepoLocation};
-use crate::shell;
-use crate::ssh;
-
 /// Where log lines from `serve`'s stderr go.
 pub type LogFn = std::sync::Arc<dyn Fn(String) + Send + Sync>;
-
-/// The argv the listener runs per connection. Built only from the config,
-/// so the client cannot change the restriction or drop append-only.
-pub fn serve_argv(repo: &Repo, backend: &dyn crate::borg::BorgBackend) -> Vec<String> {
-    let args = backend.serve_args(&repo.serve_path(), repo.append_only);
-    match &repo.location {
-        RepoLocation::Local { .. } => {
-            let mut v = vec![backend.server_binary().to_string()];
-            v.extend(args);
-            v
-        }
-        RepoLocation::Remote(r) => {
-            let t = ssh::Target::repo(repo, r);
-            let mut v = vec!["ssh".to_string()];
-            v.extend(ssh::base_args(&t));
-            v.push(t.destination());
-            // ssh joins remote words into one string for the remote shell.
-            let mut remote = vec![r.borg_path.clone()];
-            remote.extend(args);
-            v.push(shell::join(&remote));
-            v
-        }
-    }
-}
 
 pub struct Listener {
     path: PathBuf,
@@ -130,49 +102,6 @@ async fn serve_one(stream: UnixStream, argv: Vec<String>, log: LogFn) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::borg::V1;
-
-    fn cfg() -> crate::config::Config {
-        crate::config::parse(
-            r#"
-[web]
-origin = "https://b.example.com"
-[repos.laptop]
-[repos.off]
-remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path = "borg14", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
-"#,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn local_serve_is_restricted_and_append_only() {
-        let c = cfg();
-        let a = serve_argv(&c.repos["laptop"], &V1);
-        assert_eq!(a[0], "borg");
-        assert_eq!(
-            a[1..3],
-            ["serve".to_string(), "--restrict-to-repository".into()]
-        );
-        assert!(a[3].ends_with("/srv/borg/laptop"));
-        assert_eq!(a[4], "--append-only");
-    }
-
-    #[test]
-    fn remote_serve_goes_through_server_ssh() {
-        let c = cfg();
-        let a = serve_argv(&c.repos["off"], &V1);
-        let s = a.join(" ");
-        assert_eq!(a[0], "ssh");
-        assert!(s.contains("HostKeyAlias=borg-cube.repo.off"), "{s}");
-        assert!(s.contains("StrictHostKeyChecking=yes"));
-        assert!(
-            s.ends_with(
-                "zh1@zh1.rsync.net borg14 serve --restrict-to-repository borg/laptop --append-only"
-            ),
-            "{s}"
-        );
-    }
 
     #[tokio::test]
     async fn splices_socket_to_child_and_cleans_up() {

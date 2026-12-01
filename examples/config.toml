@@ -14,11 +14,10 @@ exclude = [
 [web]
 origin = "https://backup.example.com"   # what the browser uses; sets the passkey RP ID
 
-# Paste [[web.passkeys]] entries here from the setup page (none = setup mode).
-
 # ---------------------------------------------------------------- repos
 # A repo is local (/srv/borg/<name>) unless it has `remote`. Each needs the
-# secret borg-cube-passphrase-<name>. borg-cube creates a new repo itself.
+# secret borg-cube-passphrase-<name>. borg-cube creates a new repo itself
+# (a local one only if /srv/borg isn't empty; else `msg init <name>`).
 
 [repos.laptop]
 

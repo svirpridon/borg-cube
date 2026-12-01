@@ -10,15 +10,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::bootstrap::Preflight;
-use crate::borg::{self, ArchiveRef, MountSpec};
+use crate::borg;
+use crate::client::{JobProc, Tunnel};
 use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, now};
-use crate::ipc::{ArchiveInfo, Event, MountInfo, RunStatus};
+use crate::ipc::{ArchiveInfo, Event, MountInfo, RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, Reason, Stop};
-use crate::runner::{JobProc, Tunnel};
 use crate::shell::quote;
 use crate::ssh::{Master, Target};
-use crate::{maint, paths, runner};
+use crate::{client, paths};
 
 /// How long `msg mount` waits for the mount to appear before replying.
 const MOUNT_WAIT: Duration = Duration::from_secs(90);
@@ -153,24 +153,13 @@ fn parse_for(duration: Option<&str>, default: Duration) -> Result<Duration, Stri
 /// or still waiting for the repo after a while).
 pub async fn start(
     d: &Arc<Daemon>,
-    host: &str,
-    repo: &str,
+    h: Host,
+    r: Repo,
     archive: Option<String>,
     duration: Option<&str>,
 ) -> Result<MountInfo, String> {
-    if d.is_shutting_down() {
-        return Err("the daemon is shutting down".into());
-    }
-    let cfg = d.config();
-    let h = cfg
-        .hosts
-        .get(host)
-        .ok_or_else(|| format!("no host {host:?} in the config"))?
-        .clone();
-    if !h.repos.iter().any(|r| r == repo) {
-        return Err(format!("host {host} has no repo {repo:?}"));
-    }
-    let r = cfg.repos.get(repo).expect("validated").clone();
+    let (host, repo) = (h.name.clone(), r.name.clone());
+    let (host, repo) = (host.as_str(), repo.as_str());
     let dur = parse_for(duration, h.mount_max)?;
     let archive = match archive {
         Some(a) => Some(resolve_archive(d, repo, &a)?),
@@ -188,31 +177,26 @@ pub async fn start(
         expires_at: now() + dur.as_secs(),
         mounted: false,
     })?;
-    let (run, cancel) = d
-        .start_run(host, repo, "mount")
+    let run = d
+        .spawn_run(host, repo, RunKind::Mount, async move |d, run, stop| {
+            let job = Job {
+                d: d.clone(),
+                host: h,
+                repo: r,
+                archive,
+                run,
+                ch,
+            };
+            let f = job.run(stop).await;
+            if let Some(mut i) = d.mounts.remove(&job.host.name, &job.repo.name) {
+                i.mounted = false;
+                d.emit(Event::MountEnded(i));
+            }
+            let _ = job.ch.phase.send(Phase::Ended);
+            f
+        })
         .inspect_err(|_| drop(d.mounts.remove(host, repo)))?;
     d.mounts.update(host, repo, |i| i.run = run.clone());
-
-    let job = Job {
-        d: d.clone(),
-        host: h,
-        repo: r,
-        archive,
-        run: run.clone(),
-        ch,
-    };
-    d.clone().spawn_task(async move {
-        let stop = Stop::new(cancel, job.d.shutdown_signal());
-        let f = job.run(stop).await;
-        let d = &job.d;
-        let info = d.mounts.remove(&job.host.name, &job.repo.name);
-        let _ = job.ch.phase.send(Phase::Ended);
-        d.finish(&job.run, f);
-        if let Some(mut i) = info {
-            i.mounted = false;
-            d.emit(Event::MountEnded(i));
-        }
-    });
 
     let _ = tokio::time::timeout(MOUNT_WAIT, phase.wait_for(|p| *p != Phase::Starting)).await;
     if let Some(i) = d.mounts.get(host, repo) {
@@ -296,6 +280,7 @@ struct Job {
 }
 
 /// Where the mount goes on the client.
+#[derive(Clone)]
 struct Place {
     /// `mount_point`: made 0700, so other local users can't reach the mount.
     base: String,
@@ -307,7 +292,8 @@ struct Place {
 impl Place {
     /// A shell test: is it mounted?
     fn mounted(&self) -> String {
-        format!("grep -qs ' {} fuse' /proc/mounts", self.dir)
+        let line = format!(" {} fuse", self.dir);
+        format!("grep -qsF -- {} /proc/mounts", quote(&line))
     }
 
     /// A lazy unmount: it goes even while something still uses the mount.
@@ -349,56 +335,40 @@ impl Job {
                 ..Finished::ok()
             },
         };
-        d.mark_running(run);
-
-        let target = Target::host(&self.host);
-        let ctl =
-            paths::runtime_dir().join(format!("ctl-{}-mount-{}", self.host.name, self.repo.name));
-        d.log(
-            run,
-            format!("connecting to {}@{}", target.user, target.host),
-        );
-        let master = match stop.run(Master::open(target, ctl)).await {
+        let name = format!("{}-mount-{}", self.host.name, self.repo.name);
+        let master = match client::connect(d, &self.host, &name, run, &mut stop).await {
             Ok(m) => m,
             Err(e) => return e.into(),
         };
-        let mut undo = runner::Undo::default();
-        let mut mount_dir = None;
-        let result = (self
-            .steps(&master, &mut stop, &mut undo, &mut mount_dir)
-            .await)
+        let mut undo = client::Undo::default();
+        let mut place = None;
+        let result = (self.steps(&master, &mut stop, &mut undo, &mut place).await)
             .unwrap_or_else(Finished::from);
         let lost = result.status == RunStatus::Interrupted
-            && result.error.as_deref() == Some(runner::LINK_LOST);
+            && result.error.as_deref() == Some(client::LINK_LOST);
         if lost {
             // The link dropped: borg mount may still be running on the
             // client. Reconnect and clean up there.
             master.close().await;
-            self.recover(mount_dir.as_deref(), undo.dir.as_deref())
-                .await;
+            self.recover(place.as_ref(), undo.dir.as_deref()).await;
             if let Some(l) = undo.listener.take() {
                 l.stop().await;
             }
         } else {
-            if let Some(dir) = &mount_dir {
+            if let Some(p) = &place {
                 let _ = tokio::time::timeout(
-                    runner::TEARDOWN_STEP,
-                    master.run_script(&format!("rmdir -- {} 2>/dev/null\n", quote(dir))),
+                    client::TEARDOWN_STEP,
+                    master.run_script(&format!("rmdir -- {} 2>/dev/null\n", quote(&p.dir))),
                 )
                 .await;
             }
-            runner::teardown(d, &master, run, undo).await;
+            client::teardown(d, &master, run, undo).await;
             master.close().await;
         }
 
         // The client had the repo (append-only, but borg 1 can still queue
         // a delete): the tamper check, as after a create.
-        if stop.now().is_none()
-            && let Err(JobError::Failed(e)) =
-                maint::reconcile(d, &self.repo, Some(&what), run, &mut stop).await
-        {
-            d.log(run, format!("tamper check: {e}"));
-        }
+        client::tamper_check(d, &self.repo, &what, run, &mut stop).await;
         result
     }
 
@@ -406,14 +376,14 @@ impl Job {
         &self,
         m: &Master,
         stop: &mut Stop,
-        undo: &mut runner::Undo,
-        mount_dir: &mut Option<String>,
+        undo: &mut client::Undo,
+        placed: &mut Option<Place>,
     ) -> Result<Finished, JobError> {
         let (d, run, host) = (&self.d, self.run.as_str(), &self.host);
-        let t = runner::open_tunnel(d, m, host, &host.mount_command, &self.repo, run, stop, undo)
+        let t = client::open_tunnel(d, m, host, &host.mount_command, &self.repo, run, stop, undo)
             .await?;
         let place = self.place(m, &t.preflight).await?;
-        *mount_dir = Some(place.dir.clone());
+        *placed = Some(place.clone());
         let job = self.launch(m, &t, &place).await?;
         let mut job = match self.wait_until_mounted(m, job, &place, stop).await {
             Ok(j) => j,
@@ -471,14 +441,11 @@ impl Job {
             Vec::new()
         };
         let mut argv = host.mount_command.clone();
-        argv.extend(borg::backend(&self.repo).mount_args(&MountSpec {
-            archive: (self.archive.as_ref()).map(|a| ArchiveRef {
-                name: &a.name,
-                id: &a.id,
-            }),
-            mount_point: &place.dir,
-            options: &options,
-        }));
+        argv.extend(borg::mount_args(
+            self.archive.as_ref().map(|a| a.name.as_str()),
+            &place.dir,
+            &options,
+        ));
         let pre = [
             format!("mkdir -p -- {}", quote(&place.base)),
             format!("chmod 700 -- {}", quote(&place.base)),
@@ -493,7 +460,7 @@ impl Job {
             run,
             format!("borg mount {what} -> {}:{}", host.name, place.dir),
         );
-        runner::launch(d, m, &self.repo, t, &argv, &pre, run).await
+        client::launch(d, m, &self.repo, t, &argv, &pre, run).await
     }
 
     /// Wait (up to 60 s) for the mount to show up in /proc/mounts. On
@@ -515,13 +482,13 @@ impl Job {
                 return Ok(job);
             }
             if tokio::time::Instant::now() > deadline {
-                runner::interrupt(d, m, run, &mut job, "not mounted after 60s").await;
+                client::interrupt(d, m, run, &mut job, "not mounted after 60s").await;
                 break;
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 r = stop.stopped() => {
-                    runner::interrupt(d, m, run, &mut job, r.text()).await;
+                    client::interrupt(d, m, run, &mut job, r.text()).await;
                     let _ = job.finish().await;
                     return Err(Finished::stopped(r));
                 }
@@ -573,7 +540,7 @@ impl Job {
         };
         let exited = matches!(end, Ok(End::Exited));
         if !exited {
-            runner::interrupt(d, m, run, &mut job, why).await;
+            client::interrupt(d, m, run, &mut job, why).await;
         }
         let (code, _, last_error) = job.finish().await;
         // ssh exits 255 (or dies by a signal) when the link drops.
@@ -581,7 +548,7 @@ impl Job {
             return Finished {
                 status: RunStatus::Interrupted,
                 exit_code: code,
-                error: Some(runner::LINK_LOST.into()),
+                error: Some(client::LINK_LOST.into()),
                 archive: None,
             };
         }
@@ -609,7 +576,7 @@ impl Job {
     /// After a dropped link: a fresh connection to stop borg mount, unmount,
     /// and remove the mount dir and the job dir. Best effort; if the client
     /// is gone, the next mount's sweep cleans up.
-    async fn recover(&self, mount_dir: Option<&str>, job_dir: Option<&str>) {
+    async fn recover(&self, place: Option<&Place>, job_dir: Option<&str>) {
         let d = &self.d;
         let run = self.run.as_str();
         d.log(run, "link lost: reconnecting to clean up on the client");
@@ -634,15 +601,17 @@ impl Job {
             }
         };
         let mut s = String::new();
-        if let Some(dir) = mount_dir {
+        if let Some(p) = place {
             // borg mount's own process: find it by its mount point.
             s.push_str(&format!(
                 "for p in $(pgrep -f -- {pat}); do kill -INT \"$p\" 2>/dev/null; done\nsleep 2\n",
-                pat = quote(&format!("mount --foreground.* {dir}$"))
+                pat = quote(&format!("mount --foreground.* {}$", p.dir))
             ));
             s.push_str(&format!(
-                "if grep -qs ' {dir} fuse' /proc/mounts; then fusermount3 -u -z {q} 2>/dev/null || fusermount -u -z {q} 2>/dev/null; fi\nrmdir -- {q} 2>/dev/null\n",
-                q = quote(dir)
+                "if {}; then {} 2>/dev/null; fi\nrmdir -- {} 2>/dev/null\n",
+                p.mounted(),
+                p.unmount(),
+                quote(&p.dir)
             ));
         }
         if let Some(j) = job_dir {

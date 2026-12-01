@@ -61,12 +61,10 @@ async function register(prefix, token) {
     const name = document.getElementById("name").value;
     const o = await post(prefix + "/options", { token, name });
     const cred = await navigator.credentials.create({ publicKey: withBuffers(o.publicKey) });
-    const r = await post(prefix + "/verify",
-                         { token, name, ceremony: o.ceremony, credential: asJson(cred) });
-    const pre = document.getElementById("snippet");
-    pre.textContent = r.snippet;
-    pre.hidden = false;
-    say("Registered. Add this to the config file:");
+    await post(prefix + "/verify",
+               { token, name, ceremony: o.ceremony, credential: asJson(cred) });
+    if (prefix === "/setup") { location.href = "/login"; return; }
+    say("Registered.");
     document.getElementById("status").className = "";
   } catch (e) { say(e.message); }
 }

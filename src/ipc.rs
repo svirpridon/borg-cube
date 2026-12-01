@@ -1,103 +1,112 @@
 //! The messages between the CLI, the web UI and the daemon (PLAN.md
-//! "Protocol"). One line of JSON in (an `Envelope`), one line of JSON out,
+//! "Protocol"). One line of JSON in (a `Request`), one line of JSON out,
 //! wrapped as `{"Ok": …}` or `{"Err": "…"}`. `EventStream` keeps the
 //! connection open and sends one `Event` per line. The CLI and the daemon
-//! are always the same build (the CLI runs in the daemon's container), so
-//! there are no compatibility rules; the daemon refuses another build.
+//! are the same binary in one container, so there are no compatibility
+//! rules.
 
+use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
-/// What the CLI sends: its build, then the request.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Envelope {
-    pub build: String,
-    pub request: Request,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// A request to the daemon. It is also `borg-cube msg`'s command line
+/// (clap parses straight into it), so the doc comments are the CLI help.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Subcommand)]
 pub enum Request {
-    Version,
+    /// Hosts, targets, repos, running jobs, mounts.
     Status,
+    /// Run history, newest first.
     Runs {
+        #[arg(long)]
         host: Option<String>,
+        #[arg(long)]
         repo: Option<String>,
+        /// How many (default 20).
+        #[arg(short = 'n', long)]
         limit: Option<usize>,
     },
-    Log {
-        run: String,
-    },
-    Run {
-        host: String,
-        repo: Option<String>,
-    },
-    Cancel {
-        run: String,
-    },
-    Reload,
-    EventStream,
-    Archives {
-        repo: String,
-    },
-    Init {
-        repo: String,
-    },
-    Prune {
-        repo: String,
-    },
-    Compact {
-        repo: String,
-    },
-    Check {
-        repo: String,
-    },
-    Reindex {
-        repo: Option<String>,
-    },
-    Unfreeze {
-        repo: String,
-    },
-    BreakLock {
-        repo: String,
-    },
-    Health,
+    /// A run's log (`-f` follows a running one).
+    #[command(skip)]
+    Log { run: String },
+    /// Start a backup session now, for all of the host's repos or one.
+    Run { host: String, repo: Option<String> },
+    /// Cancel a running job (a backup cancels the rest of its session), with full teardown.
+    Cancel { run: String },
+    /// A repo's archives, from the index.
+    Archives { repo: String },
+    /// Mounts on clients, and their time left.
     Mounts,
+    /// Mount a repo (or one archive) on the client; prints the client path.
     Mount {
         host: String,
-        /// None: the host's first repo.
+        /// The repo (default: the host's first).
+        #[arg(long)]
         repo: Option<String>,
+        /// Archive name, id, or unique id prefix (default: all of them).
         archive: Option<String>,
-        /// A duration like "2h"; None means the host's `mount_max`.
+        /// How long before it unmounts (default: the host's mount_max).
         #[serde(rename = "for")]
+        #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
+    /// End a mount.
     Unmount {
         host: String,
-        /// None: the host's first repo.
+        /// The repo (default: the host's first).
+        #[arg(long)]
         repo: Option<String>,
     },
+    /// Add time to a mount (default: the host's mount_max from now).
     Extend {
         host: String,
-        /// None: the host's first repo.
+        /// The repo (default: the host's first).
+        #[arg(long)]
         repo: Option<String>,
         #[serde(rename = "for")]
+        #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
-    SetupUrl,
-    /// Extract an archive (or some paths of it) on the client, into `to`
-    /// (absolute; default `<home>/borg-cube-restore/<repo>-<time>`).
+    /// Restore an archive (or some paths of it) onto the client, into a new
+    /// directory (default `<home>/borg-cube-restore/<repo>-<time>`).
     Restore {
         host: String,
-        /// None: the host's first repo.
+        /// The repo (default: the host's first).
+        #[arg(long)]
         repo: Option<String>,
+        /// Archive name, id, or unique id prefix.
         archive: String,
+        /// Paths inside the archive (default: everything).
         paths: Vec<String>,
+        /// Absolute directory on the client; must be empty or missing.
+        #[arg(long)]
         to: Option<String>,
     },
-    /// Copy the borg 1 repo named by this borg 2 repo's `migrate_from`
-    /// into it.
-    Migrate {
-        repo: String,
-    },
+    /// Create a repo, or adopt one that's already there (server side; local,
+    /// or over SSH for a remote one). The daemon does this for every repo
+    /// when it starts, but creates a local one only if /srv/borg isn't empty.
+    Init { repo: String },
+    /// Prune every host's archives in the repo by its retention, then compact.
+    Prune { repo: String },
+    /// Free the space of deleted archives.
+    Compact { repo: String },
+    /// Verify the repo (`borg check`).
+    Check { repo: String },
+    /// Rebuild the archive index from the repo (all repos if none given).
+    Reindex { repo: Option<String> },
+    /// Clear a tamper freeze, after a human has looked; the index then follows the repo.
+    Unfreeze { repo: String },
+    /// `borg break-lock`; refused while borg-cube itself is using the repo.
+    BreakLock { repo: String },
+    /// Reprint the passkey setup URL (setup mode only).
+    SetupUrl,
+    /// Forget every web passkey and log everyone out, then print a new
+    /// setup URL. For when the passkeys are lost.
+    ResetPasskeys,
+    /// Liveness probe for the container healthcheck; exit 0 or 1.
+    Health,
+    /// The daemon's version and build.
+    Version,
+    /// Stream events until interrupted.
+    EventStream,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,10 +136,6 @@ pub enum Event {
         n: u64,
         text: String,
     },
-    ConfigReloaded,
-    ConfigRejected {
-        error: String,
-    },
     ShuttingDown,
     RepoFrozen {
         repo: String,
@@ -147,12 +152,11 @@ pub enum Event {
 pub struct Status {
     pub version: String,
     pub shutting_down: bool,
-    pub config_error: Option<String>,
     pub hosts: Vec<HostStatus>,
     pub repos: Vec<RepoStatus>,
     pub running: Vec<RunInfo>,
     pub mounts: Vec<MountInfo>,
-    /// True while no passkey is configured (the web UI is in setup mode).
+    /// True while no passkey is registered (the web UI is in setup mode).
     pub setup_mode: bool,
 }
 
@@ -185,7 +189,6 @@ pub struct RepoStatus {
     pub name: String,
     /// "local" or "remote <user>@<host>".
     pub location: String,
-    pub borg_version: u8,
     pub archives: u64,
     pub frozen: Option<Frozen>,
     /// What holds borg-cube's lock on the repo right now.
@@ -225,29 +228,29 @@ impl RunStatus {
             RunStatus::Succeeded | RunStatus::SucceededWithWarnings
         )
     }
+}
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RunStatus::Queued => "Queued",
-            RunStatus::Running => "Running",
-            RunStatus::Succeeded => "Succeeded",
-            RunStatus::SucceededWithWarnings => "SucceededWithWarnings",
-            RunStatus::Failed => "Failed",
-            RunStatus::Cancelled => "Cancelled",
-            RunStatus::Interrupted => "Interrupted",
-        }
-    }
+/// What a run does: a job on a client (create, mount, restore) or on a
+/// repo from the server (the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunKind {
+    Create,
+    Mount,
+    Restore,
+    Init,
+    Prune,
+    Compact,
+    Check,
+    Reindex,
+    Unfreeze,
+    BreakLock,
+}
 
-    pub fn parse(s: &str) -> RunStatus {
-        match s {
-            "Queued" => RunStatus::Queued,
-            "Running" => RunStatus::Running,
-            "Succeeded" => RunStatus::Succeeded,
-            "SucceededWithWarnings" => RunStatus::SucceededWithWarnings,
-            "Cancelled" => RunStatus::Cancelled,
-            "Interrupted" => RunStatus::Interrupted,
-            _ => RunStatus::Failed,
-        }
+impl std::fmt::Display for RunKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
+        f.write_str(v.as_str().ok_or(std::fmt::Error)?)
     }
 }
 
@@ -257,8 +260,7 @@ pub struct RunInfo {
     /// Empty for server-side repo jobs (prune, check, …) not tied to a host.
     pub host: String,
     pub repo: String,
-    /// create | mount | init | prune | compact | check | reindex | break-lock
-    pub kind: String,
+    pub kind: RunKind,
     /// Unix seconds.
     pub started: u64,
     pub ended: Option<u64>,
@@ -344,20 +346,5 @@ mod tests {
         assert_eq!(serde_json::to_string(&ok).unwrap(), r#"{"Ok":"Handled"}"#);
         let err: Reply = Err("nope".into());
         assert_eq!(serde_json::to_string(&err).unwrap(), r#"{"Err":"nope"}"#);
-    }
-
-    #[test]
-    fn run_status_round_trips() {
-        for s in [
-            RunStatus::Queued,
-            RunStatus::Running,
-            RunStatus::Succeeded,
-            RunStatus::SucceededWithWarnings,
-            RunStatus::Failed,
-            RunStatus::Cancelled,
-            RunStatus::Interrupted,
-        ] {
-            assert_eq!(RunStatus::parse(s.as_str()), s);
-        }
     }
 }
