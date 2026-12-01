@@ -152,10 +152,9 @@ only what it could read anyway. borg's cache lives in the login user's
    the fingerprint with
    [rsync.net's published fingerprints](https://www.rsync.net/resources/fingerprints.txt).
 3. Configure the repo with `remote = { user, host, path, borg_path, host_key }`.
-   `borg_path` names the borg binary on the repo host for the repo's
-   major version (rsync.net provides several, e.g. `borg14`; borg-cube
-   runs `<borg_path> --version` there first and refuses a mismatch);
-   `path` is relative to the account's home.
+   `borg_path` names the borg 1.x binary on the repo host (rsync.net
+   provides several, e.g. `borg14`); `path` is relative to the account's
+   home.
 
 The server's key can prune, so whoever controls the server can destroy the
 offsite copy.

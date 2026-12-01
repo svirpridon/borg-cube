@@ -195,10 +195,11 @@ Notes:
 - Everything the server does to a local repo it also does to a remote one,
   over SSH: `init`, the tamper check, prune, compact, check and archive
   listing. The backend passes `BORG_RSH` (key + known_hosts) and
-  `--remote-path <borg_path>`, and this lives in `src/borg/` like all other
-  borg arguments.
-- Preflight for a remote repo also runs `<borg_path> --version` on the repo
-  host and refuses a major-version mismatch.
+  `--remote-path <borg_path>`, and this lives in `src/borg.rs` like all
+  other borg arguments.
+- There is no separate version check on the repo host (decision 49): a
+  wrong `borg_path` fails the job with borg's own error ("Connection
+  closed by remote host. Is borg working on the server?").
 - rsync.net ships several borg binaries; `borg_path` picks one (e.g.
   `borg14`, verify the name at M3). Check that its `serve` supports
   `--restrict-to-repository` and `--append-only` as expected.
@@ -1092,7 +1093,7 @@ restart keeps the history. Notes:
   (authorized_keys options, sudoers, polkit, FUSE), rsync.net and
   recovery.
 - To verify on a real account: rsync.net's borg binary names
-  (`borg_path`); the remote version preflight refuses a wrong one.
+  (`borg_path`). (The remote version preflight was removed: decision 49.)
 
 M10 is done (2026-11-30): `tests/integration/m10.sh` checks a per-target
 `manual` schedule (the scheduler backs up the host's other target only)
@@ -1306,5 +1307,14 @@ Made 2026-11-30, after a review for complexity:
     `--json` / `--wait` are the CLI's own). Run kinds are an enum
     (`RunKind`). The web UI keeps its own short list of form actions,
     because that list is what limits what a browser can ask for.
+49. No version check on remote repo hosts: borg reports a wrong
+    `borg_path` itself, and with borg 1 only there's no version mix left to
+    catch; it saved an ssh login per job. The client's borg version is
+    still checked, from the preflight output it already prints.
+50. Run logs record every command borg-cube runs for the job (`server$`
+    / `client$` lines, with the repo URL) and every exit code, so a pasted
+    log is enough to debug from. Command lines never hold a secret; the
+    passphrase is only in an environment or an `export` that isn't logged
+    (`m1.sh` checks the logs).
 
 Still open: none.

@@ -12,11 +12,11 @@ use crate::borg;
 use crate::config::{Host, Repo};
 use crate::daemon::Daemon;
 use crate::ipc::RunStatus;
-use crate::job::{Finished, JobError, Reason, STOP_GRACE, Stop, within};
+use crate::job::{self, Finished, JobError, Reason, STOP_GRACE, Stop, within};
 use crate::maint;
 use crate::paths;
 use crate::secrets;
-use crate::shell::quote;
+use crate::shell::{join, quote};
 use crate::ssh::{Master, Target};
 use crate::tunnel::{Listener, LogFn};
 
@@ -54,8 +54,6 @@ pub async fn open_tunnel(
     stop: &mut Stop,
     undo: &mut Undo,
 ) -> Result<Tunnel, JobError> {
-    stop.run(maint::check_remote_version(repo)).await?;
-
     // 2. Preflight.
     let out = stop
         .run(m.run_script(&bootstrap::preflight_script(borg_command)))
@@ -91,6 +89,10 @@ pub async fn open_tunnel(
     // 3. Listener.
     let sock = paths::runtime_dir().join(format!("job-{run}.sock"));
     let argv = borg::serve_argv(repo);
+    d.log(
+        run,
+        format!("listener runs per connection: {}", join(&argv)),
+    );
     let dd = d.clone();
     let runid = run.to_string();
     let log: LogFn = Arc::new(move |l| dd.log(&runid, l));
@@ -123,12 +125,18 @@ pub struct JobProc {
     pub pid: Arc<Mutex<Option<u32>>>,
     stdout: tokio::task::JoinHandle<String>,
     stderr: tokio::task::JoinHandle<Option<String>>,
+    /// For logging the exit.
+    d: Arc<Daemon>,
+    run: String,
 }
 
 impl JobProc {
     /// Wait for the end; returns (exit code, stdout, last error line).
     pub async fn finish(mut self) -> (Option<i32>, String, Option<String>) {
         let code = self.child.wait().await.ok().and_then(|s| s.code());
+        // ssh passes on borg's exit code; 255 is ssh's own (link lost).
+        self.d
+            .log(&self.run, format!("client borg: {}", job::exit_text(code)));
         (
             code,
             self.stdout.await.unwrap_or_default(),
@@ -155,6 +163,12 @@ pub async fn launch(
         pre,
         argv,
     });
+    // The pre lines and argv hold no secret; the passphrase is only in an
+    // `export` the log leaves out.
+    for l in pre {
+        d.log(run, format!("client$ {l}"));
+    }
+    d.log(run, format!("client$ {}   [repo {}]", join(argv), t.url));
     let mut child = m
         .shell()
         .stdin(Stdio::piped())
@@ -191,6 +205,8 @@ pub async fn launch(
         pid,
         stdout,
         stderr,
+        d: d.clone(),
+        run: run.to_string(),
     })
 }
 

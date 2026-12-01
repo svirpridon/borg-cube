@@ -19,6 +19,7 @@ use crate::ipc::{RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, STOP_GRACE, Stop};
 use crate::paths;
 use crate::secrets;
+use crate::shell::join;
 
 /// A repo job, as queued by the CLI, the UI, a session or the scheduler.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +94,16 @@ pub async fn server_borg(
     stop: &mut Stop,
 ) -> Result<BorgRun, JobError> {
     let env = borg::server_env(repo, &secrets::passphrase(&repo.name)?);
+    // The command line holds no secret (the passphrase is in the env).
+    d.log(
+        run,
+        format!(
+            "server$ {} {}   [repo {}]",
+            borg::BINARY,
+            join(&args),
+            borg::server_repo_url(repo)
+        ),
+    );
     let mut cmd = Command::new(borg::BINARY);
     cmd.args(&args)
         .envs(env)
@@ -133,6 +144,7 @@ pub async fn server_borg(
         return Err(r.into());
     }
     let code = child.wait().await.ok().and_then(|s| s.code());
+    d.log(run, format!("server borg: {}", job::exit_text(code)));
     Ok(BorgRun {
         code,
         stdout: stdout.await.unwrap_or_default(),
@@ -166,33 +178,6 @@ pub fn log_borg_stderr(
         }
         last_error
     })
-}
-
-/// Remote preflight (PLAN.md "Remote repos"): the repo host's
-/// `<borg_path> --version` must match the repo's borg major version.
-pub async fn check_remote_version(repo: &Repo) -> Result<(), String> {
-    let RepoLocation::Remote(r) = &repo.location else {
-        return Ok(());
-    };
-    let t = crate::ssh::Target::repo(repo, r);
-    let argv = borg::on_repo_host(repo, r, vec!["--version".into()]);
-    let out = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = job::within(std::time::Duration::from_secs(60), out)
-        .await
-        .map_err(|e| format!("ssh to {}: {e}", r.host))?;
-    if !out.status.success() && out.status.code() == Some(255) {
-        return Err(crate::ssh::explain(
-            &String::from_utf8_lossy(&out.stderr),
-            &t,
-        ));
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let line = line.lines().next().unwrap_or("");
-    borg::check_version(line).map_err(|e| format!("repo host {} ({}): {e}", r.host, r.borg_path))
 }
 
 /// Run a repo job: wait for the repo, then do it.
@@ -244,7 +229,6 @@ async fn init(
     run: &str,
     stop: &mut Stop,
 ) -> Result<(), JobError> {
-    check_remote_version(repo).await?;
     let url = borg::server_repo_url(repo);
     let listed = server_borg(d, repo, borg::list_args(), run, stop).await?;
     if listed.ok() {
