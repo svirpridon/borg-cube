@@ -22,7 +22,22 @@ trap cleanup EXIT
 
 step() { printf '\n== %s\n' "$*"; }
 ok()   { printf '  ok    %s\n' "$*"; }
-bad()  { printf '  FAIL  %s\n' "$*"; fail=1; }
+bad()  { printf '  FAIL  %s\n' "$*"; fail=1; dump_runs || true; }
+
+# After a failed check, what the daemon saw: the latest runs with the end
+# of each one's log, and the end of the server log. (CI keeps nothing else.)
+dump_runs() {
+  local out ids id
+  out=$(msg runs -n 4 2>&1) || { printf '      (msg runs: %s)\n' "$out"; return 0; }
+  sed 's/^/      /' <<<"$out"
+  ids=$(msg runs -n 4 --json 2>/dev/null | grep -o '"id":"[0-9]*-[0-9]*"' | cut -d'"' -f4)
+  for id in $ids; do
+    printf '      -- log %s\n' "$id"
+    msg log "$id" 2>&1 | tail -n 25 | sed 's/^/        /'
+  done
+  printf '      -- server log\n'
+  podman logs --tail 15 bc-server 2>&1 | sed 's/^/        /'
+}
 check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
 x()    { podman exec "$@"; }
 msg()  { podman exec bc-server borg-cube msg "$@"; }
