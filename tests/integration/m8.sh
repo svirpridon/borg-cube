@@ -55,7 +55,7 @@ EOT
 
 step "run the release image (as in the README)"
 podman volume rm -f bc-test-state >/dev/null 2>&1 || true
-podman run -d --name bc-server --hostname borg-cube --network "$net" \
+podman run -d --name bc-server --hostname borg-cube --network "$net" "${hosts[@]}" \
   -v "$work/etc:/etc/borg-cube:ro" -v bc-test-state:/var/lib/borg-cube \
   --tmpfs /run/borg-cube:mode=0700 \
   --secret bc-test-ssh-key,target=borg-cube-ssh-key,mode=0400 \

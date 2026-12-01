@@ -8,6 +8,13 @@ cd "$repo_root"
 img=localhost/borg-cube-test
 net=bc-test
 names=(bc-server bc-client bc-offsite)
+# Fixed addresses in /etc/hosts instead of podman's DNS: aardvark-dns
+# (podman 4.9 on the CI runner) stops answering for several seconds when a
+# container on the network stops or starts, and the tests stop bc-offsite.
+subnet=10.89.250.0/24
+client_ip=10.89.250.10
+offsite_ip=10.89.250.11
+hosts=(--add-host "client:$client_ip" --add-host "offsite:$offsite_ip")
 work=$(mktemp -d)
 fail=0
 
@@ -83,11 +90,11 @@ machines() { # repo names…
   step "client and offsite"
   podman rm -f -t 0 "${names[@]}" >/dev/null 2>&1 || true
   podman network rm "$net" >/dev/null 2>&1 || true
-  podman network create "$net" >/dev/null
+  podman network create --disable-dns --subnet "$subnet" "$net" >/dev/null
   # The client gets FUSE for mounts (PLAN.md "Test strategy").
-  podman run -d --name bc-client --hostname client --network "$net" --network-alias client \
+  podman run -d --name bc-client --hostname client --network "$net" --ip "$client_ip" \
     --device /dev/fuse --cap-add SYS_ADMIN "$img" >/dev/null
-  podman run -d --name bc-offsite --hostname offsite --network "$net" --network-alias offsite "$img" >/dev/null
+  podman run -d --name bc-offsite --hostname offsite --network "$net" --ip "$offsite_ip" "$img" >/dev/null
   for _ in $(seq 50); do
     x bc-client test -f /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null &&
       x bc-offsite test -f /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null && break
@@ -132,7 +139,7 @@ start_server() {
   step "server: borg-cube daemon under tini"
   local prep="mkdir -p /srv/borg/lost+found"
   [[ ${EMPTY_REPOS_VOLUME:-} == 1 ]] && prep=true
-  podman run -d --name bc-server --hostname borg-cube --network "$net" \
+  podman run -d --name bc-server --hostname borg-cube --network "$net" "${hosts[@]}" \
     -v "$bin:/usr/local/bin/borg-cube:ro" \
     -v "$work/etc:/etc/borg-cube:ro" \
     -v "$work/secrets:/run/secrets:ro" \
