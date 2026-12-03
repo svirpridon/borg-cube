@@ -59,7 +59,8 @@ EOF
 
 start_server
 v=$(msg version --json)
-check "version --json has the daemon's version and build" grep -q '"version":"0.1.0 (dev)"' <<<"$v"
+ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+check "version --json has the daemon's version ($ver) and build" grep -q "\"version\":\"$ver (dev)\"" <<<"$v"
 check "the socket speaks one line of JSON" sh -c \
   "printf '%s\n' '\"Status\"' | podman exec -i bc-server socat - UNIX-CONNECT:/run/borg-cube/control.sock | grep -q '^{\"Ok\":{\"Status\"'"
 check "validate --print shows resolved defaults" sh -c "podman exec bc-server borg-cube validate --print | grep -q 'probe_every = \"15m\"'"
