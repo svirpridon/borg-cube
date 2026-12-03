@@ -8,6 +8,7 @@
   {{ m.status(r.status) }}
   <span class="grow"></span>
   {% if r.status == "Running" or r.status == "Queued" %}{{ m.btn("cancel", "Cancel", back, run=r.id, cls="danger") }}{% endif %}
+  {% if deletable %}{{ m.btn("delete-run", "Delete", "/runs", run=r.id, cls="danger", confirm="Delete run " ~ r.id ~ " and its log?") }}{% endif %}
 </div>
 <p class="muted">run {{ r.id }}, {{ r.kind }}, started {{ r.started|time }}{% if r.ended %}, ended {{ r.ended|time }}{% endif %}{% if r.exit_code is not none %}, exit {{ r.exit_code }}{% endif %}</p>
 {% if r.error %}<p class="err-text">{{ r.error }}</p>{% endif %}

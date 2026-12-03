@@ -116,3 +116,10 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   live();
 });
+
+// Forms with data-confirm (deleting a run) ask first. Delegated, so it
+// also covers rows a live refresh puts in.
+document.addEventListener("submit", (e) => {
+  const msg = e.target.dataset && e.target.dataset.confirm;
+  if (msg && !confirm(msg)) e.preventDefault();
+});

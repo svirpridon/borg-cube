@@ -121,6 +121,17 @@ check "watcher saw BORG_PASSPHRASE in the client borg's env" grep -q '^BORG_PASS
 check "client never saw the offsite hostname" bash -c "! grep -qi offsite '$work/client.environ' '$work/bc-client.cmdline'"
 check "no private key on the client" bash -c "test -z \"\$(podman exec bc-client sh -c 'grep -rl \"PRIVATE KEY\" /home /root /tmp 2>/dev/null')\""
 
+step "delete runs (msg delete-runs)"
+if msg run laptop --wait >/dev/null 2>&1; then ok "second backup of laptop"; else bad "second backup of laptop failed"; fi
+ids=$(msg runs --host laptop --repo laptop --json | grep -o '"id":"[^"]*","host":"laptop","repo":"laptop","kind":"create"' | cut -d'"' -f4)
+newest=$(head -1 <<<"$ids"); older=$(sed -n 2p <<<"$ids")
+check "two laptop → laptop creates ($older, $newest)" test -n "$older"
+check "the newest is kept" sh -c "! podman exec bc-server borg-cube msg delete-runs $newest 2>&1 >/dev/null"
+check "an older one is deleted" sh -c "podman exec bc-server borg-cube msg delete-runs $older >/dev/null"
+check "gone from the run list" sh -c "! podman exec bc-server borg-cube msg runs -n 100 --json | grep -q '\"id\":\"$older\"'"
+check "its log is gone" sh -c "! podman exec bc-server test -e /var/lib/borg-cube/logs/$older.log"
+check "the newest run's log is still there" podman exec bc-server test -e "/var/lib/borg-cube/logs/$newest.log"
+
 step "SIGTERM (podman stop) mid-run"
 id=$(msg run slow --json | grep -o '"runs":\["[^"]*' | cut -d'"' -f4)
 check "create is running ($id)" wait_for_create "$id"

@@ -268,10 +268,69 @@ async fn setup_register_login_and_use() {
     let r = send(&d, get("/", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("<h3>laptop</h3>"), "{}", r.body);
-    assert_eq!(
-        send(&d, get("/runs", Some(&cookie))).await.status,
-        StatusCode::OK
+    // "Took" is the run's length, not time since the epoch
+    d.db.save_run(&crate::ipc::RunInfo {
+        id: "took-run".into(),
+        host: "laptop".into(),
+        repo: "laptop".into(),
+        kind: crate::ipc::RunKind::Create,
+        started: 1_000_000,
+        ended: Some(1_000_090),
+        status: crate::ipc::RunStatus::Succeeded,
+        exit_code: Some(0),
+        error: None,
+        archive: None,
+    })
+    .unwrap();
+    let r = send(&d, get("/runs", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("<td>1m</td>"), "{}", r.body);
+    assert!(!r.body.contains("years"), "{}", r.body);
+    assert!(
+        !r.body.contains("value=\"took-run\""),
+        "the only run of its kind has no Delete button"
     );
+
+    // deleting runs: an older one goes, the newest of its kind stays
+    let newer = crate::ipc::RunInfo {
+        id: "newer-run".into(),
+        started: 2_000_000,
+        ended: Some(2_000_010),
+        ..d.db.run("took-run").unwrap().unwrap()
+    };
+    d.db.save_run(&newer).unwrap();
+    let r = send(&d, get("/runs", Some(&cookie))).await;
+    assert!(
+        r.body.contains("data-confirm=\"Delete run took-run"),
+        "{}",
+        r.body
+    );
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=delete-run&run=newer-run&back=/runs",
+        ),
+    )
+    .await;
+    let loc = r.headers[header::LOCATION].to_str().unwrap();
+    assert!(loc.contains("err=") && loc.contains("is+kept"), "{loc}");
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=delete-run&run=took-run&back=/runs",
+        ),
+    )
+    .await;
+    let loc = r.headers[header::LOCATION].to_str().unwrap();
+    assert!(loc.starts_with("/runs?msg="), "{loc}");
+    assert!(d.db.run("took-run").unwrap().is_none());
+    assert!(d.db.run("newer-run").unwrap().is_some());
     assert_eq!(
         send(&d, get("/repos/laptop", Some(&cookie))).await.status,
         StatusCode::OK

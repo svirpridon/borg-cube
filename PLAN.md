@@ -396,6 +396,7 @@ applies, and a host's list is added to it.
 
 | Where | Key | Default |
 |---|---|---|
+| top | `keep_runs` | none: runs are kept forever (e.g. `"90d"`: delete finished runs and their logs that long after they end, checked hourly) |
 | host | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines"); `"manual"` = only `msg run` |
 | host | `probe_every` | `"15m"` |
 | host | `borg_command` | `["borg"]` |
@@ -543,6 +544,11 @@ web_sessions(id_hash PRIMARY KEY, created, last_seen)
 - Mounts are kept in memory only: a mount doesn't survive the daemon.
 - Stats for a new archive come from `create --json`; `reindex` fills them
   with `info --json` for archives it didn't create.
+- Old runs: `keep_runs` deletes them automatically, `msg delete-runs` and
+  the web UI's Delete by hand; both remove the row and the log file. Never
+  deleted: unfinished runs, and for each (host, repo, kind) the newest run
+  and the newest successful one, so every target keeps its latest result.
+  `target_state` (last success, for scheduling) doesn't depend on runs.
 - WAL mode. The database is small (thousands of rows), so no size options
   are needed.
 - Schema changes are numbered migrations (`PRAGMA user_version`). Nothing
@@ -558,12 +564,12 @@ no htmx, no JS build step. Every button is a plain HTML form POST.
 - **Dashboard:** hosts, each with its targets (local / offsite): last
   success, next due, current run and live log tail (server-sent events),
   plus "run now". Active mounts with their countdown.
-- **Runs:** history and full logs.
+- **Runs:** history and full logs; "Delete" on runs that may be deleted.
 - **Archives:** repo → archive list (time, size, file count), from SQLite.
 - **Mount:** "Mount on <host>" per (host, repo) and per archive; "Unmount"
   and "Extend" on an active mount. Shows the client path to open.
-- **Read-only apart from "run now", "cancel", "mount", "unmount", "extend"
-  and "unfreeze".** It never edits config.
+- **Read-only apart from "run now", "cancel", "mount", "unmount", "extend",
+  "unfreeze" and deleting a run.** It never edits config.
 - Each of these is a call to the same daemon API the CLI uses (see "CLI");
   the web layer adds auth and HTML, nothing else.
 
@@ -642,6 +648,7 @@ them all.
 | `mounts` | active mounts and time left |
 | `run <host> [<repo>]` | start a session now, for all of the host's targets or one |
 | `cancel <run>` | cancel a running job, with full teardown |
+| `delete-runs <run>…` | delete finished runs and their logs; all or none, refused for the newest (and newest successful) run of a kind per target |
 | `mount <host> [<archive>] [--repo R] [--for 2h]` | mount on the client (repo: the host's first, unless `--repo`); returns once mounted and prints the client path |
 | `unmount <host> [--repo R]` | end a mount |
 | `restore <host> <archive> [<path>…] [--repo R] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<repo>-<time>`) |
@@ -1318,5 +1325,12 @@ Made 2026-11-30, after a review for complexity:
     log is enough to debug from. Command lines never hold a secret; the
     passphrase is only in an environment or an `export` that isn't logged
     (`m1.sh` checks the logs).
+51. Old runs can be deleted: automatically after `keep_runs` (top level,
+    off by default, so nothing disappears unless asked), and by hand from
+    the CLI and the web UI. The newest run and the newest successful run of
+    each (host, repo, kind) are always kept, as are unfinished runs.
+52. A mount that someone unmounts on the client (`umount`, `fusermount -u`)
+    ends the run as Succeeded ("unmounted outside borg-cube"): `borg mount
+    --foreground` exits 0 then. Any other exit is still a failure.
 
 Still open: none.

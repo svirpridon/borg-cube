@@ -531,6 +531,9 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
             repo: opt(&f.repo),
         },
         "cancel" => Request::Cancel { run: f.run.clone() },
+        "delete-run" => Request::DeleteRuns {
+            runs: vec![f.run.clone()],
+        },
         "mount" => Request::Mount {
             host: f.host.clone(),
             repo: Some(f.repo.clone()),

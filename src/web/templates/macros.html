@@ -1,5 +1,5 @@
-{% macro btn(action, label, back, host="", repo="", run="", archive="", dur="", cls="") %}
-<form method="post" action="/action" class="inline">
+{% macro btn(action, label, back, host="", repo="", run="", archive="", dur="", cls="", confirm="") %}
+<form method="post" action="/action" class="inline"{% if confirm %} data-confirm="{{ confirm }}"{% endif %}>
   <input type="hidden" name="action" value="{{ action }}">
   <input type="hidden" name="back" value="{{ back }}">
   {% if host %}<input type="hidden" name="host" value="{{ host }}">{% endif %}

@@ -4,15 +4,16 @@
 {% block main %}
 <h2>Runs</h2>
 <table>
-  <tr><th>Run</th><th>What</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr>
+  <tr><th>Run</th><th>What</th><th>Status</th><th>Started</th><th>Took</th><th></th><th></th></tr>
   {% for r in runs %}
   <tr>
     <td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td>
     <td>{{ m.what(r) }}</td>
     <td>{{ m.status(r.status) }}</td>
     <td>{{ r.started|time }}</td>
-    <td>{% if r.ended %}{{ (r.ended - r.started)|ago }}{% endif %}</td>
+    <td>{% if r.ended %}{{ (r.ended - r.started)|secs }}{% endif %}</td>
     <td class="err-text">{% if r.error %}{{ r.error }}{% endif %}{% if r.archive %}<span class="muted">{{ r.archive.name }}: {{ r.archive.nfiles }} files</span>{% endif %}</td>
+    <td class="actions">{% if r.ended and r.status != "Running" and r.status != "Queued" and r.id not in keep %}{{ m.btn("delete-run", "Delete", back, run=r.id, confirm="Delete run " ~ r.id ~ " and its log?") }}{% endif %}</td>
   </tr>
   {% endfor %}
 </table>

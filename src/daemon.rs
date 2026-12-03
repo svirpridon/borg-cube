@@ -373,6 +373,70 @@ impl Daemon {
         Ok(g)
     }
 
+    /// Delete finished runs and their logs, all or none: refused if any is
+    /// unknown or protected (see `Db::protected_runs`).
+    pub fn delete_runs(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Err("no runs given".into());
+        }
+        let protected = self.db.protected_runs()?;
+        for id in ids {
+            let Some(r) = self.db.run(id)? else {
+                return Err(format!("no run {id}"));
+            };
+            if !r.status.is_finished() || self.state.lock().expect("lock").live.contains_key(id) {
+                return Err(format!("run {id} has not finished"));
+            }
+            if protected.contains(id) {
+                let target = [r.host.as_str(), r.repo.as_str()]
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                return Err(format!(
+                    "run {id} is kept: the newest (or newest successful) {} run of {target}",
+                    r.kind
+                ));
+            }
+        }
+        self.db.delete_runs(ids)?;
+        for id in ids {
+            let path = paths::logs_dir().join(format!("{id}.log"));
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!("{}: {e}", path.display());
+            }
+        }
+        info!(runs = ?ids, "runs deleted");
+        Ok(())
+    }
+
+    /// Delete the runs that ended more than `keep_runs` ago, except the
+    /// protected ones.
+    pub fn delete_old_runs(&self) {
+        let Some(keep) = self.config().keep_runs else {
+            return;
+        };
+        let cutoff = now().saturating_sub(keep.as_secs());
+        let old = match (self.db.runs_ended_before(cutoff), self.db.protected_runs()) {
+            (Ok(old), Ok(protected)) => old
+                .into_iter()
+                .filter(|id| !protected.contains(id))
+                .collect::<Vec<_>>(),
+            (Err(e), _) | (_, Err(e)) => {
+                warn!("deleting old runs: {e}");
+                return;
+            }
+        };
+        if !old.is_empty()
+            && let Err(e) = self.delete_runs(&old)
+        {
+            warn!("deleting old runs: {e}");
+        }
+    }
+
     pub fn has_live_job(&self, kind: RunKind, repo: &str) -> bool {
         self.state
             .lock()
@@ -487,6 +551,7 @@ impl Daemon {
                 let lines = BufReader::new(f).lines().map_while(Result::ok).collect();
                 Ok(Response::Log { lines })
             }
+            Request::DeleteRuns { runs } => self.delete_runs(&runs).map(|_| Response::Handled),
             Request::Run { host, repo } => self
                 .start_session(&host, repo.map(|r| vec![r]))
                 .map(|runs| Response::Started { runs }),
@@ -837,6 +902,18 @@ fn prepare(cfg: &Config) -> Result<(UnixListener, Db), String> {
 }
 
 /// `borg-cube daemon`. Returns the process exit code.
+/// `keep_runs`: at startup, then hourly.
+async fn delete_old_runs(d: Arc<Daemon>) {
+    let mut shutdown = d.shutdown_signal();
+    loop {
+        d.delete_old_runs();
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
+}
+
 pub async fn run() -> i32 {
     let cfg = match config::load(&paths::config_file()) {
         Ok(c) => c,
@@ -871,6 +948,7 @@ pub async fn run() -> i32 {
     };
     d.auto_init();
     let sched = tokio::spawn(sched::run(d.clone()));
+    let cleanup = tokio::spawn(delete_old_runs(d.clone()));
     info!(
         version = VERSION,
         build = BUILD,
@@ -895,6 +973,7 @@ pub async fn run() -> i32 {
 
     d.shutdown().await;
     sched.abort();
+    cleanup.abort();
     web.abort();
     control.abort();
     let _ = std::fs::remove_file(paths::control_socket());

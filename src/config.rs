@@ -23,6 +23,15 @@ pub struct Config {
     /// Global excludes; also prepended to each host's (see `finish`).
     #[serde(default, deserialize_with = "de::patterns")]
     pub exclude: Vec<String>,
+    /// Delete finished runs (and their logs) this long after they end;
+    /// None keeps them forever. The newest runs of each kind are kept.
+    #[serde(
+        default,
+        deserialize_with = "de::opt_duration",
+        serialize_with = "ser_opt_duration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub keep_runs: Option<Duration>,
     pub web: Web,
     #[serde(default)]
     pub repos: BTreeMap<String, Repo>,
@@ -248,6 +257,13 @@ fn mount_max() -> Duration {
 
 fn ser_duration<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&humantime::format_duration(*d).to_string())
+}
+
+fn ser_opt_duration<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => ser_duration(d, s),
+        None => s.serialize_none(),
+    }
 }
 
 // ---------------------------------------------------------------- errors
@@ -537,6 +553,10 @@ mod de {
             Ok(_) => Err("must be longer than zero".into()),
             Err(e) => Err(format!("{s:?}: {e}")),
         })
+    }
+
+    pub fn opt_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        duration(d).map(Some)
     }
 
     pub fn command<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -942,6 +962,19 @@ schedules = { z = "0 3 * * *" }
         );
         let e = errors(&text);
         assert!(e[0].contains("unknown key type \"ssh-dss\""), "{e:?}");
+    }
+
+    #[test]
+    fn keep_runs() {
+        assert_eq!(parse(&minimal()).unwrap().keep_runs, None);
+        let c = parse(&format!("keep_runs = \"90d\"\n{}", minimal())).unwrap();
+        assert_eq!(c.keep_runs, Some(Duration::from_secs(90 * 86400)));
+        let out = toml::to_string(&c).unwrap();
+        let line = out.lines().find(|l| l.starts_with("keep_runs = ")).unwrap();
+        let again = parse(&format!("{line}\n{}", minimal())).unwrap();
+        assert_eq!(again.keep_runs, c.keep_runs, "{line} reads back");
+        let e = errors(&format!("keep_runs = \"0s\"\n{}", minimal()));
+        assert!(e[0].contains("keep_runs"), "{e:?}");
     }
 
     #[test]

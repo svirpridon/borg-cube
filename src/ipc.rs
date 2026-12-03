@@ -27,6 +27,12 @@ pub enum Request {
     /// A run's log (`-f` follows a running one).
     #[command(skip)]
     Log { run: String },
+    /// Delete finished runs and their logs. The newest run, and the newest
+    /// successful one, of each kind per host and repo are kept.
+    DeleteRuns {
+        #[arg(required = true)]
+        runs: Vec<String>,
+    },
     /// Start a backup session now, for all of the host's repos or one.
     Run { host: String, repo: Option<String> },
     /// Cancel a running job (a backup cancels the rest of its session), with full teardown.

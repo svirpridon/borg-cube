@@ -2,7 +2,7 @@
 //! the archive index, passkeys and web sessions. A cache of what
 //! the repos say, plus borg-cube's own history; the repos are the truth.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -181,6 +181,53 @@ impl Db {
             )
             .optional()
             .map_err(e)
+    }
+
+    /// Runs that must not be deleted: unfinished ones, and for each (host,
+    /// repo, kind) the newest run and the newest successful one.
+    pub fn protected_runs(&self) -> R<HashSet<String>> {
+        let c = self.c();
+        let mut st = c
+            .prepare(
+                "SELECT id FROM runs WHERE status IN ('Queued', 'Running')
+                 UNION
+                 SELECT (SELECT id FROM runs n WHERE n.host = r.host AND n.repo = r.repo AND n.kind = r.kind
+                         ORDER BY started DESC, id DESC LIMIT 1)
+                 FROM runs r GROUP BY host, repo, kind
+                 UNION
+                 SELECT (SELECT id FROM runs n WHERE n.host = r.host AND n.repo = r.repo AND n.kind = r.kind
+                           AND n.status IN ('Succeeded', 'SucceededWithWarnings')
+                         ORDER BY started DESC, id DESC LIMIT 1)
+                 FROM runs r GROUP BY host, repo, kind",
+            )
+            .map_err(e)?;
+        st.query_map([], |r| r.get::<_, Option<String>>(0))
+            .map_err(e)?
+            .filter_map(|r| r.transpose())
+            .collect::<Result<_, _>>()
+            .map_err(e)
+    }
+
+    /// Finished runs that ended before `cutoff` (unix seconds), oldest first.
+    pub fn runs_ended_before(&self, cutoff: u64) -> R<Vec<String>> {
+        let c = self.c();
+        let mut st = c
+            .prepare("SELECT id FROM runs WHERE ended < ?1 ORDER BY started, id")
+            .map_err(e)?;
+        st.query_map([cutoff], |r| r.get(0))
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)
+    }
+
+    pub fn delete_runs(&self, ids: &[String]) -> R<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        for id in ids {
+            tx.execute("DELETE FROM runs WHERE id = ?1", [id])
+                .map_err(e)?;
+        }
+        tx.commit().map_err(e)
     }
 
     /// After a hard kill: whatever was running didn't finish.
@@ -556,6 +603,35 @@ mod tests {
         assert_eq!(r1.ended, Some(200));
         assert_eq!(db.runs(Some("laptop"), None, 10).unwrap().len(), 2);
         assert_eq!(db.runs(Some("other"), None, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn protected_and_deletable_runs() {
+        let db = Db::memory();
+        let at = |id: &str, kind: RunKind, started: u64, status: RunStatus| {
+            let mut r = run(id, status);
+            r.kind = kind;
+            r.started = started;
+            r.ended = status.is_finished().then_some(started + 5);
+            db.save_run(&r).unwrap();
+        };
+        at("a", RunKind::Create, 10, RunStatus::Succeeded);
+        at("b", RunKind::Create, 20, RunStatus::Succeeded); // newest success
+        at("c", RunKind::Create, 30, RunStatus::Failed); // newest
+        at("d", RunKind::Check, 15, RunStatus::Failed); // newest check, no success
+        at("e", RunKind::Create, 40, RunStatus::Running);
+        at("f", RunKind::Mount, 1, RunStatus::Succeeded);
+        at("g", RunKind::Mount, 2, RunStatus::Cancelled);
+        let p = db.protected_runs().unwrap();
+        let mut p: Vec<_> = p.into_iter().collect();
+        p.sort();
+        // e (running) is now the newest create, so c is no longer protected
+        assert_eq!(p, ["b", "d", "e", "f", "g"]);
+        assert_eq!(db.runs_ended_before(26).unwrap(), ["f", "g", "a", "d", "b"]);
+        db.delete_runs(&["a".into(), "c".into()]).unwrap();
+        assert!(db.run("a").unwrap().is_none());
+        assert!(db.run("c").unwrap().is_none());
+        assert_eq!(db.run_count().unwrap(), 5);
     }
 
     #[test]

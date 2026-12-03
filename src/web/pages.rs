@@ -33,6 +33,7 @@ fn env() -> &'static Environment<'static> {
         }
         e.add_filter("time", |t: u64| fmt_time(t));
         e.add_filter("ago", |t: u64| fmt_secs(now().saturating_sub(t)));
+        e.add_filter("secs", |d: u64| fmt_secs(d));
         e.add_filter("until", |t: u64| fmt_secs(t.saturating_sub(now())));
         e.add_filter("bytes", fmt_bytes);
         e
@@ -70,12 +71,15 @@ pub async fn dashboard(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> 
 }
 
 pub async fn runs(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Response {
-    match d.db.runs(None, None, 200) {
-        Ok(runs) => render(
+    match (d.db.runs(None, None, 200), d.db.protected_runs()) {
+        (Ok(runs), Ok(keep)) => render(
             "runs.html",
-            context! { nav => true, msg => f.msg, err => f.err, runs => v(&runs), back => "/runs" },
+            context! {
+                nav => true, msg => f.msg, err => f.err, runs => v(&runs),
+                keep => v(&keep), back => "/runs",
+            },
         ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        (Err(e), _) | (_, Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -93,11 +97,13 @@ pub async fn run(
         Ok(Reply::Log { lines }) => lines,
         _ => Vec::new(),
     };
+    let deletable =
+        info.status.is_finished() && d.db.protected_runs().is_ok_and(|p| !p.contains(&id));
     render(
         "run.html",
         context! {
             nav => true, msg => f.msg, err => f.err, r => v(&info),
-            lines => lines, back => format!("/runs/{id}"),
+            lines => lines, back => format!("/runs/{id}"), deletable => deletable,
         },
     )
 }
