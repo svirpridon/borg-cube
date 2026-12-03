@@ -119,6 +119,16 @@ check "run marked Interrupted (link lost)" sh -c "podman exec bc-server borg-cub
 check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
 clean_both_ends "after a dropped link"
 
+step "unmounted outside borg-cube"
+out=$(json mount laptop)
+check "mounted" grep -q '"mounted":true' <<<"$out"
+x bc-client umount /home/me/borg-cube/laptop
+check "mount ends" wait_for 60 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
+check "idle" wait_idle 60
+check "run Succeeded, not failed" sh -c "podman exec bc-server borg-cube msg runs --host laptop -n 1 --json | grep -q '\"kind\":\"mount\"[^}]*\"status\":\"Succeeded\"[^}]*unmounted outside borg-cube'"
+check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
+clean_both_ends "after an outside unmount"
+
 step "daemon shutdown while mounted"
 out=$(json mount laptop)
 check "mounted" grep -q '"mounted":true' <<<"$out"

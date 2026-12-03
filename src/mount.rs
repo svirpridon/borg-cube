@@ -562,6 +562,12 @@ impl Job {
                 error: Some(why.into()),
                 ..Finished::ok()
             },
+            // borg mount --foreground exits 0 once its mount is gone: someone
+            // unmounted it on the client (umount, fusermount -u).
+            Ok(End::Exited) if code == Some(0) => Finished {
+                error: Some("unmounted outside borg-cube".into()),
+                ..Finished::ok()
+            },
             Ok(End::Exited) => {
                 Finished::failed(job::exit_error("borg mount", code, last_error.as_deref()))
             }
