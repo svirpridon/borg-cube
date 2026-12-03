@@ -24,7 +24,9 @@ crates.io; publishing it is undecided, but nothing should stop it.
   run or a mount; that is unavoidable because borg encrypts where it runs.)
 - **Several repos per host, local or remote.** A host can back up to a repo
   on the borg-cube server and to an offsite repo (rsync.net) in the same
-  session. Each repo gets its own independent `create`.
+  session. Each repo gets its own independent `create`. Where repos live is
+  a **vault** (`[vault.localhost]`, `[vault."zh1234.rsync.net"]`); a repo
+  is one backup host's directory in one vault.
 - Each host defines its own borg command prefix, e.g.
   `systemd-inhibit --what=sleep ... borg`, so machines that sleep stay awake
   for the run.
@@ -88,14 +90,14 @@ crates.io; publishing it is undecided, but nothing should stop it.
  │  │   check; local or over ssh)   │  │              │   │       borg create ...      │
  │  ├ archive list → SQLite         │  │              │   └ <mount_command> mount      │
  │  └ web UI + CLI control socket   │  │              │       (on demand: UI or CLI)   │
- │ /srv/borg/<repo> (local repos)   │  │              │                                │
+ │ <vault path>/<host> (local repos)│  │              │                                │
  └──────────────────────────────────┘  │              └────────────────────────────────┘
                                        │  ssh (same server key)
                                        ▼
                            ┌────────────────────────┐
                            │ offsite (rsync.net)    │
                            │ borg14 serve           │
-                           │ borg/<repo>  (repos)   │
+                           │ ~/<host>  (repos)      │
                            └────────────────────────┘
 ```
 
@@ -109,7 +111,7 @@ it (see "Several repos per host").
    `ssh -M -S $RUNTIME/ctl-<session> -o ControlPersist=no -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes -o BatchMode=yes user@client`
    The tool owns this ssh config; it does not use `~/.ssh/config`. Host
    keys come from the TOML (see "Host keys"), so the command also carries
-   `-o HostKeyAlias=borg-cube.host.<name> -o UserKnownHostsFile=$RUNTIME/known_hosts
+   `-o HostKeyAlias=borg-cube.backup.<name> -o UserKnownHostsFile=$RUNTIME/known_hosts
    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes`.
 2. **Preflight over the master:** `uname`, `<borg_command> --version`, check
    that `socat` (the relay) is installed, `mktemp -d
@@ -123,7 +125,7 @@ it (see "Several repos per host").
    to its stdin/stdout:
    - local repo: `borg serve --restrict-to-repository <path> [--append-only]`
    - **remote repo:** `ssh -i /run/secrets/borg-cube-ssh-key -o UserKnownHostsFile=$RUNTIME/known_hosts
-     -o HostKeyAlias=borg-cube.repo.<name> -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=15 user@repohost <borg_path> serve
+     -o HostKeyAlias=borg-cube.vault.<name> -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=15 user@repohost <borg_path> serve
      --restrict-to-repository <path> [--append-only]`. The daemon builds this
      command, so the client can't change the restriction or drop
      append-only.
@@ -184,10 +186,16 @@ Notes:
   because it doesn't go through the job's `borg serve`. **Append-only is on
   by default**; a repo can set `append_only = false`.
 
-### Remote repos (rsync.net)
+### Vaults: local and remote repos (rsync.net)
 
-- A repo is **local** (at `/srv/borg/<repo>`) unless it has `remote = {
-  user, host, port, path, borg_path }`. Remote repos are reached only by the
+- Repos live in **vaults**. `[vault.localhost]` is the server's own disk
+  (`path` = a directory in the container); any other `[vault."<dns name>"]`
+  is a machine reached over ssh (`user`, `host` (default: the key), `port`,
+  `path`, `borg_path`, `host_key`). Each backup host that lists a vault gets
+  its own repo there, in a directory named after the host:
+  `<path>/<host>` (on a remote vault, `path` is relative to the login's
+  home and defaults to the home itself). No `[vault.localhost]` means no
+  local repos. Remote repos are reached only by the
   server, with the same `borg-cube-ssh-key` it uses to log in to clients.
   Clients never see the private key or the remote hostname. (A second key
   was considered and dropped: both would live in the same container and
@@ -204,7 +212,7 @@ Notes:
   `borg14`, verify the name at M3). Check that its `serve` supports
   `--restrict-to-repository` and `--append-only` as expected.
 - `check` reads the whole repo over the WAN; remote repos still default to
-  weekly, like local ones. A repo can change `check_schedule`.
+  weekly, like local ones. A vault can change `check_schedule`.
 - Threat note: the server's SSH key can prune, so whoever owns the
   borg-cube server can destroy the offsite copy. If rsync.net allows it,
   restrict the key's entry there (e.g. `command=`/`restrict`) as far as
@@ -212,7 +220,8 @@ Notes:
 
 ### Several repos per host
 
-- A host lists `repos = ["laptop", "laptop-offsite"]`. Each (host, repo) is a
+- A host lists its vaults: `vaults = ["localhost", "zh1234.rsync.net"]`.
+  Each (host, vault) is a repo, with the id `<host>@<vault>`, and a
   **target** with its own `last_success`, so a failed offsite run doesn't
   hide a good local one, and the other way round.
 - When any target is due and the host is reachable, the session runs every
@@ -223,19 +232,19 @@ Notes:
   per repo id, so the two don't fight.
 - Prune, compact and the archive-list update for each repo run **after the client session
   closes**, so a laptop can go back to sleep as soon as its creates are done.
-- Schedule is per host, and a host's `schedules = { <repo> = "<cron>" }`
+- Schedule is per host, and a host's `schedules = { <vault> = "<cron>" }`
   overrides it per target (e.g. offsite daily, local hourly; or
   `"manual"`). A session runs only the targets that are due.
 
 ### Mounting on the client
 
 - **Mount** is in the UI per (host, repo) and per archive, and in the CLI
-  as `borg-cube msg mount <host> [<archive>] [--repo R]`. Either starts a
+  as `borg-cube msg mount <host> [<archive>] [--vault V]`. Either starts a
   long-lived mount job: same master connection,
   listener and forward as a create; the bootstrap runs
   `exec <mount_command...> mount --foreground <version-specific args> <repo or archive> <mount_point>`.
 - `mount_point` is per host and absolute (default
-  `<home of ssh.user>/borg-cube`); the bootstrap creates `<mount_point>/<repo>`
+  `<home of user>/borg-cube`); the bootstrap creates `<mount_point>/<vault>`
   and removes it if empty after unmount. `mount_command` defaults to
   `borg_command`, so the sleep inhibitor also holds while mounted; a host can
   override it.
@@ -264,9 +273,9 @@ Notes:
 ### Client login modes
 
 Not prescribed: each host picks what fits, and the tool works the same way in
-all three cases. Only `ssh.user` and `borg_command` differ.
+all three cases. Only `user` and `borg_command` differ.
 
-| Mode | `ssh.user` | `borg_command` ends with | Backs up |
+| Mode | `user` | `borg_command` ends with | Backs up |
 |---|---|---|---|
 | Root | `root` | `borg` | everything |
 | User + sudo | `backup` (or anyone) | `sudo --preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO borg` | everything the sudoers rule allows |
@@ -320,7 +329,7 @@ the remote repo host.
   archive list with the index. If an archive is missing that borg-cube didn't
   prune itself, **freeze the repo**: no prune, compact or check; show a red
   banner in the UI with the missing archives and the last client job; log
-  loudly. `borg-cube msg unfreeze <repo>` clears it, after a human has looked
+  loudly. `borg-cube msg unfreeze <host> <vault>` clears it, after a human has looked
   (the borg docs explain how to roll back the repo's transaction log).
 
 ### Borg
@@ -355,23 +364,26 @@ exclude = [
 [web]
 origin = "https://backup.example.com"       # required: what the browser sees; sets the RP ID
 
-[repos.laptop]                              # local: /srv/borg/laptop
-                                            # passphrase: secret borg-cube-passphrase-laptop
-[repos.laptop-offsite]                      # remote, reached only by the server
-remote = { user = "zh1234", host = "zh1234.rsync.net", path = "borg/laptop", borg_path = "borg14",
-           host_key = "ssh-ed25519 AAAAC3Nza…" }   # check against rsync.net's published fingerprints
+[vault.localhost]                           # the server's disk; leave it out for no local repos
+path = "/srv/borg"                          # repos at /srv/borg/<backup name>
 
-[repos.desktop]
+[vault."zh1234.rsync.net"]                  # remote, reached only by the server; key = ssh host
+user      = "zh1234"
+borg_path = "borg14"
+host_key  = "ssh-ed25519 AAAAC3Nza…"        # check against rsync.net's published fingerprints
+# path: root relative to the home (default: the home) → ~/laptop.lan
 
-[hosts.desktop]                             # plain-user mode: my own files, no root
-repos        = ["desktop"]
-ssh          = { user = "me", host = "desktop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+[backup."desktop.lan"]                      # plain-user mode: my own files, no root
+vaults       = ["localhost"]                # passphrase: secret borg-cube-passphrase-desktop.lan
+user         = "me"
+host_key     = "ssh-ed25519 AAAAC3Nza…"
 borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=borg-cube", "--why=backup", "borg"]
 sources      = ["/home/me"]
 
-[hosts.laptop]                              # user + sudo mode, local + offsite
-repos    = ["laptop", "laptop-offsite"]     # run in this order
-ssh      = { user = "backup", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+[backup."laptop.lan"]                       # user + sudo mode, local + offsite
+vaults   = ["localhost", "zh1234.rsync.net"]   # run in this order
+user     = "backup"
+host_key = "ssh-ed25519 AAAAC3Nza…"
 schedule = "0 */2 * * *"                    # every 2 hours instead of hourly
 borg_command = [
   "systemd-inhibit",
@@ -389,31 +401,37 @@ mount_point = "/home/me/borg-cube"          # needs -o allow_other via sudo (see
 
 ### Optional keys and their defaults
 
-A `[defaults]` table can override any of the per-host or per-repo defaults
-below for all hosts or repos. A host's or repo's own value then replaces the
-default (it is not merged), **except `exclude`**: the top-level list always
-applies, and a host's list is added to it.
+A `[defaults]` table can override any of the per-backup or per-vault
+defaults below for all backups or vaults. A table's own value then replaces
+the default (it is not merged), **except `exclude`**: the top-level list
+always applies, and a host's list is added to it. Repo settings
+(`append_only`, `compression`, `retention`, `check_schedule`) are set on
+the vault and apply to every repo in it.
 
 | Where | Key | Default |
 |---|---|---|
 | top | `keep_runs` | none: runs are kept forever (e.g. `"90d"`: delete finished runs and their logs that long after they end, checked hourly) |
-| host | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines"); `"manual"` = only `msg run` |
-| host | `probe_every` | `"15m"` |
-| host | `borg_command` | `["borg"]` |
-| host | `mount_command` | same as `borg_command` |
-| host | `mount_point` | `<home of ssh.user>/borg-cube` |
-| host | `mount_max` | `"4h"` |
-| host | `exclude`, `pre_hook`, `post_hook` | `[]` (hooks: an argv run on the client before / after the session's creates) |
-| host | `ssh.port` | `22` |
-| host | `wake_on_lan` | none (`{ mac, broadcast }`) |
-| repo | `append_only` | `true` |
-| repo | `compression` | `"zstd,6"` |
-| repo | `retention` | `{ hourly = 24, daily = 7, weekly = 4, monthly = 12, yearly = 5 }` |
-| repo | `check_schedule` | `"0 3 * * 0"` (weekly), local and remote |
-| repo | `remote.port` | `22` |
+| backup | `schedule` | `"0 * * * *"` (hourly; cron, see "Sleepy machines"); `"manual"` = only `msg run` |
+| backup | `probe_every` | `"15m"` |
+| backup | `borg_command` | `["borg"]` |
+| backup | `mount_command` | same as `borg_command` |
+| backup | `mount_point` | `<home of user>/borg-cube` |
+| backup | `mount_max` | `"4h"` |
+| backup | `exclude`, `pre_hook`, `post_hook` | `[]` (hooks: an argv run on the client before / after the session's creates) |
+| backup | `host` | the table's key |
+| backup | `port` | `22` |
+| backup | `wake_on_lan` | none (`{ mac, broadcast }`) |
+| vault | `append_only` | `true` |
+| vault | `compression` | `"zstd,6"` |
+| vault | `retention` | `{ hourly = 24, daily = 7, weekly = 4, monthly = 12, yearly = 5 }` |
+| vault | `check_schedule` | `"0 3 * * 0"` (weekly), local and remote |
+| vault (remote) | `host` | the table's key |
+| vault (remote) | `port` | `22` |
+| vault (remote) | `path` | the login's home |
+| vault (remote) | `borg_path` | `"borg"` |
 
-Retention and compression are per repo, so an offsite repo can keep more or
-less than the local one. Retention maps straight to `prune --keep-hourly …
+Retention and compression are per vault, so an offsite repo can keep more
+or less than the local one. Retention maps straight to `prune --keep-hourly …
 --keep-yearly`.
 
 ### Validation
@@ -421,17 +439,20 @@ less than the local one. Retention maps straight to `prune --keep-hourly …
 Strict (`#[serde(deny_unknown_fields)]`):
 - unknown keys are errors;
 - sources, `mount_point`, and excludes with a leading `/` are absolute;
-- every host's repos exist;
-- every host's `ssh` and every remote repo has a `host_key` (one OpenSSH
-  public key line, or a list of them); a missing one is an error that
-  suggests `borg-cube keyscan <hostname>`;
+- every vault a backup lists exists, once;
+- every backup and every remote vault has a `user` and a `host_key` (one
+  OpenSSH public key line, or a list of them); a missing key is an error
+  that suggests `borg-cube keyscan <hostname>`;
+- `[vault.localhost]` has an absolute `path` and no ssh keys;
 - cron expressions and durations parse;
-- repo names match `[a-z0-9-]+`, because they name secrets and directories;
+- backup and vault names are DNS-like (lowercase letters, digits, `-`,
+  `.`; no leading `-`/`.`, no `..`), because they name secrets,
+  directories and repo ids;
 - a retention keeps something (not all zeros);
 - `wake_on_lan.broadcast` is an IP address, optionally with `:port`.
 
 At startup the daemon also checks that every secret it needs exists: one
-passphrase per repo, and the SSH key. For a missing one it prints the
+passphrase per backup host, and the SSH key. For a missing one it prints the
 `podman secret create` command that makes it. `borg-cube validate --print` prints the resolved config.
 
 ### Secrets
@@ -442,11 +463,11 @@ Secrets are podman secrets, mounted as files (podman's default
 | Secret | Contents | Needed |
 |---|---|---|
 | `borg-cube-ssh-key` | private key the server uses for clients and remote repo hosts | always |
-| `borg-cube-passphrase-<repo>` | repo passphrase | one per repo |
+| `borg-cube-passphrase-<backup>` | passphrase of the host's repos (all its vaults) | one per backup host |
 
 ```sh
-podman secret create borg-cube-passphrase-laptop ./laptop.pass
-podman run --secret borg-cube-passphrase-laptop --secret borg-cube-ssh-key,mode=0400 …
+podman secret create borg-cube-passphrase-laptop.lan ./laptop.pass
+podman run --secret borg-cube-passphrase-laptop.lan --secret borg-cube-ssh-key,mode=0400 …
 ```
 
 - **Used where they are mounted, never copied.** The SSH key needs
@@ -469,12 +490,12 @@ podman run --secret borg-cube-passphrase-laptop --secret borg-cube-ssh-key,mode=
 The server verifies every machine it connects to (clients and remote repo
 hosts) against keys in the TOML. There is no trust-on-first-use.
 
-- Each host's `ssh` table and each remote repo's `remote` table has
+- Each `[backup.…]` and each remote `[vault.…]` has
   `host_key`: an OpenSSH public key line (`ssh-ed25519 AAAA…`), or a list of
   them if the machine has several key types or a key is being rotated.
 - At startup, the daemon writes `$RUNTIME/known_hosts` with
-  one entry per name, under an alias: `borg-cube.host.<name>` or
-  `borg-cube.repo.<name>`. ssh is run with `HostKeyAlias` set to that alias,
+  one entry per name, under an alias: `borg-cube.backup.<name>` or
+  `borg-cube.vault.<name>`. ssh is run with `HostKeyAlias` set to that alias,
   so a changed DNS name, IP or port doesn't matter, and one machine's key
   can't vouch for another.
 - A mismatch fails the job with "host key changed for <name>" and the
@@ -642,22 +663,22 @@ them all.
 | Command | Does |
 |---|---|
 | `status` | hosts, targets, last success, next due, running jobs, mounts, frozen repos |
-| `runs [--host H] [--repo R] [-n N]` | run history |
+| `runs [--host H] [--repo <host>@<vault>] [-n N]` | run history |
 | `log <run> [-f]` | a run's log; `-f` follows a running one |
-| `archives <repo>` | the repo's archives, from SQLite |
+| `archives <host> [<vault>]` | the repo's archives, from SQLite |
 | `mounts` | active mounts and time left |
-| `run <host> [<repo>]` | start a session now, for all of the host's targets or one |
+| `run <host> [<vault>]` | start a session now, for all of the host's vaults or one |
 | `cancel <run>` | cancel a running job, with full teardown |
 | `delete-runs <run>…` | delete finished runs and their logs; all or none, refused for the newest (and newest successful) run of a kind per target |
-| `mount <host> [<archive>] [--repo R] [--for 2h]` | mount on the client (repo: the host's first, unless `--repo`); returns once mounted and prints the client path |
-| `unmount <host> [--repo R]` | end a mount |
-| `restore <host> <archive> [<path>…] [--repo R] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<repo>-<time>`) |
-| `extend <host> [--repo R] [--for 1h]` | add time to a mount |
-| `init <repo>` | create the repo, or adopt it if it's there; unlike the automatic init, creates a local repo even on an empty `/srv/borg` |
-| `prune <repo>`, `compact <repo>`, `check <repo>` | maintenance now |
-| `reindex [<repo>]` | rebuild archive rows from the repo |
-| `unfreeze <repo>` | clear a tamper freeze, after a human has looked |
-| `break-lock <repo>` | `borg break-lock`; refused while borg-cube itself holds the repo |
+| `mount <host> [<archive>] [--vault V] [--for 2h]` | mount on the client (vault: the host's first, unless `--vault`); returns once mounted and prints the client path |
+| `unmount <host> [--vault V]` | end a mount |
+| `restore <host> <archive> [<path>…] [--vault V] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<vault>-<time>`) |
+| `extend <host> [--vault V] [--for 1h]` | add time to a mount |
+| `init <host> [<vault>]` | create the repo, or adopt it if it's there; unlike the automatic init, creates a local repo even in an empty local vault |
+| `prune`, `compact`, `check` `<host> [<vault>]` | maintenance now |
+| `reindex [<host>] [<vault>]` | rebuild archive rows from the repos (all, a host's, or one) |
+| `unfreeze <host> [<vault>]` | clear a tamper freeze, after a human has looked |
+| `break-lock <host> [<vault>]` | `borg break-lock`; refused while borg-cube itself holds the repo |
 | `setup-url` | reprint the passkey setup URL (setup mode only) |
 | `reset-passkeys` | forget every web passkey and session; back to setup mode, prints the new setup URL |
 | `health` | liveness probe; exit 0 or 1 (the container `HEALTHCHECK`) |
@@ -776,7 +797,7 @@ much smaller (re-measure at the next image build).
 | `/run/secrets/borg-cube-*` | SSH keys, passphrases (see "Secrets") | podman secrets |
 | `/var/lib/borg-cube` | SQLite, run logs | volume |
 | `/run/borg-cube` | runtime: control socket, job and ControlMaster sockets, copied key, generated known_hosts | tmpfs |
-| `/srv/borg/<repo>` | local repos | volume |
+| `/srv/borg` (suggested) | local repos, if `[vault.localhost] path` points here | volume |
 | `8484/tcp` | web UI (plain HTTP, behind a TLS reverse proxy) | `-p` |
 | `TZ` env | timezone for cron schedules | `-e TZ=…`, default UTC |
 | hostname `borg-cube` | fixed, so borg can recognise its own stale locks after a crash | `--hostname borg-cube` |
@@ -825,7 +846,7 @@ and in a Quadlet `.container` unit `PodmanArgs=--stop-timeout=60` plus
   reuse after a container restart can't make a stale lock look live);
 - a lock borg can't clear (e.g. on rsync.net) makes `--lock-wait` time out:
   the run fails with "repo locked", `status` and the UI show it, and
-  `borg-cube msg break-lock <repo>` clears it after a human checks.
+  `borg-cube msg break-lock <host> <vault>` clears it after a human checks.
 
 **Healthcheck.**
 `HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 CMD ["borg-cube", "msg", "health"]`
@@ -997,7 +1018,7 @@ client path, and checks that unmount, `mount_max`, a dropped link (the
 server's ssh killed) and daemon shutdown each leave no mount, dir, borg,
 relay or socket behind, and that a create waits while the repo is
 mounted. Notes from building it:
-- Each mount has its own master connection (`ctl-<host>-mount-<repo>`),
+- Each mount has its own master connection (`ctl-<run>`),
   so a mount doesn't block backups of the host's other repos.
 - `msg mount` returns once `/proc/mounts` on the client shows the mount
   (or after 90 s, still "mounting" if it waits for the repo).
@@ -1280,6 +1301,7 @@ Made:
 37. Host commands (`mount`, `unmount`, `extend`, `restore`) take the repo
     as `--repo`, defaulting to the host's first repo, so the common case
     is `msg mount laptop` rather than `msg mount laptop laptop`.
+    *(Now `--vault`, see 53.)*
 38. *(Withdrawn with borg 2, see 43.)* A borg 2 repo named its borg 1
     source with `migrate_from`, and `msg migrate` copied the archives.
 39. The client relay is `socat`, required next to borg; the `relay`
@@ -1332,5 +1354,22 @@ Made 2026-11-30, after a review for complexity:
 52. A mount that someone unmounts on the client (`umount`, `fusermount -u`)
     ends the run as Succeeded ("unmounted outside borg-cube"): `borg mount
     --foreground` exits 0 then. Any other exit is still a failure.
+53. The config is organised around machines, not repos (2026-12-02):
+    `[backup."<dns name>"]` for each machine backed up (ssh keys flat in
+    the table: `user`, `host` (default: the key), `port`, `host_key`) and
+    `[vault."<dns name>"]` for each place repos live; `[vault.localhost]`
+    is the server's own disk at `path`, and leaving it out means no local
+    repos. Repos aren't declared: a backup's `vaults = [...]` gives one
+    repo per vault at `<vault path>/<backup name>` (a remote vault's path
+    defaults to the login's home), with the id `<backup>@<vault>`. "Vault",
+    not "archive", because borg's archives are the backups inside a repo.
+    One passphrase per backup host (`borg-cube-passphrase-<backup>`) for
+    all its repos; each repo still has its own repokey. Repo settings
+    (`append_only`, `compression`, `retention`, `check_schedule`) are set
+    per vault. Commands take `<host> [<vault>]` (`--vault` where a
+    positional archive follows), defaulting to the host's first vault.
+    ssh control sockets are named after the run (`ctl-<run>`), so long
+    host names can't overflow the socket path. A repo has exactly one
+    backup host, so prune works on that host's archives only.
 
 Still open: none.

@@ -21,4 +21,4 @@
 {% else %}<span class="st bad">failed</span>{% endif %}
 {% endmacro %}
 
-{% macro what(r) %}{% if r.kind == "create" %}{{ r.host }} → {{ r.repo }}{% else %}{{ r.kind }} {{ r.repo }}{% if r.host %} ({{ r.host }}){% endif %}{% endif %}{% endmacro %}
+{% macro what(r) %}{% if r.kind == "create" %}{{ r.host }} → {{ r.repo|vault }}{% else %}{{ r.kind }} {% if r.host %}{{ r.host }} → {% endif %}{{ r.repo|vault }}{% endif %}{% endmacro %}

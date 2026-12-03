@@ -28,11 +28,14 @@ fn cfg_text() -> String {
         r#"
 [web]
 origin = "{ORIGIN}"
-[repos.laptop]
-[hosts.laptop]
-repos   = ["laptop"]
-ssh     = {{ user = "me", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }}
-sources = ["/home"]
+[vault.localhost]
+path = "/srv/borg"
+[backup.laptop]
+vaults   = ["localhost"]
+user     = "me"
+host     = "laptop.lan"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources  = ["/home"]
 "#
     )
 }
@@ -272,7 +275,7 @@ async fn setup_register_login_and_use() {
     d.db.save_run(&crate::ipc::RunInfo {
         id: "took-run".into(),
         host: "laptop".into(),
-        repo: "laptop".into(),
+        repo: "laptop@localhost".into(),
         kind: crate::ipc::RunKind::Create,
         started: 1_000_000,
         ended: Some(1_000_090),
@@ -332,7 +335,9 @@ async fn setup_register_login_and_use() {
     assert!(d.db.run("took-run").unwrap().is_none());
     assert!(d.db.run("newer-run").unwrap().is_some());
     assert_eq!(
-        send(&d, get("/repos/laptop", Some(&cookie))).await.status,
+        send(&d, get("/repos/laptop@localhost", Some(&cookie)))
+            .await
+            .status,
         StatusCode::OK
     );
     assert_eq!(

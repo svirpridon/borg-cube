@@ -35,10 +35,6 @@ pub fn runtime_dir() -> PathBuf {
     under("/run/borg-cube")
 }
 
-pub fn repos_dir() -> PathBuf {
-    under("/srv/borg")
-}
-
 pub fn control_socket() -> PathBuf {
     runtime_dir().join("control.sock")
 }
@@ -52,8 +48,9 @@ pub fn known_hosts() -> PathBuf {
     runtime_dir().join("known_hosts")
 }
 
-pub fn passphrase_secret(repo: &str) -> String {
-    format!("borg-cube-passphrase-{repo}")
+/// The passphrase of a backup host's repos.
+pub fn passphrase_secret(host: &str) -> String {
+    format!("borg-cube-passphrase-{host}")
 }
 
 /// The web UI's listen address.

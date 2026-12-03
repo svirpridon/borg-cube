@@ -36,6 +36,10 @@ fn env() -> &'static Environment<'static> {
         e.add_filter("secs", |d: u64| fmt_secs(d));
         e.add_filter("until", |t: u64| fmt_secs(t.saturating_sub(now())));
         e.add_filter("bytes", fmt_bytes);
+        // the vault part of a repo id, `<host>@<vault>`
+        e.add_filter("vault", |r: String| {
+            r.rsplit_once('@').map_or(r.clone(), |(_, v)| v.to_string())
+        });
         e
     })
 }
@@ -113,19 +117,30 @@ pub async fn repo(
     Path(repo): Path<String>,
     Query(f): Query<Flash>,
 ) -> Response {
-    let mut archives = match d.handle(Request::Archives { repo: repo.clone() }).await {
+    let Some(r) = d.config().repos.get(&repo).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("no repo {repo:?} in the config"),
+        )
+            .into_response();
+    };
+    let req = Request::Archives {
+        host: r.host.clone(),
+        vault: Some(r.vault.clone()),
+    };
+    let mut archives = match d.handle(req).await {
         Ok(Reply::Archives(a)) => a,
         Ok(_) => Vec::new(),
         Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
     };
-    let hosts = d.config().hosts_using(&repo);
-    let status = d.status().repos.into_iter().find(|r| r.name == repo);
+    let status = d.status().repos.into_iter().find(|s| s.name == repo);
     archives.reverse(); // newest first
     render(
         "repo.html",
         context! {
             nav => true, msg => f.msg, err => f.err, back => format!("/repos/{repo}"),
-            repo => repo, status => v(&status), archives => v(&archives), hosts => hosts,
+            repo => repo, host => r.host, vault => r.vault, status => v(&status),
+            archives => v(&archives),
         },
     )
 }

@@ -273,13 +273,18 @@ fn status_word(s: RunStatus) -> &'static str {
     }
 }
 
+/// The vault part of a repo id (`<host>@<vault>`).
+fn vault_of(repo: &str) -> &str {
+    repo.rsplit_once('@').map_or(repo, |(_, v)| v)
+}
+
 fn ago(t: u64) -> String {
     fmt_secs(now().saturating_sub(t))
 }
 
 fn run_line(r: &RunInfo) -> String {
     let what = if r.kind == RunKind::Create {
-        format!("{}/{}", r.host, r.repo)
+        format!("{} -> {}", r.host, vault_of(&r.repo))
     } else {
         format!("{} {}", r.kind, r.repo)
     };
@@ -350,11 +355,12 @@ fn print_status(s: &Status) {
     for r in &s.repos {
         if let Some(f) = &r.frozen {
             println!(
-                "\nREPO {} FROZEN since {}: {}\n  after checking, run `borg-cube msg unfreeze {}`",
+                "\nREPO {} FROZEN since {}: {}\n  after checking, run `borg-cube msg unfreeze {} {}`",
                 r.name,
                 fmt_time(f.at),
                 f.reason,
-                r.name
+                r.host,
+                r.vault
             );
         }
     }
@@ -385,7 +391,7 @@ fn print_status(s: &Status) {
             {
                 extra.push_str(&format!("  last attempt failed: {e}"));
             }
-            println!("  {:<20} {last}{extra}", t.repo);
+            println!("  -> {:<20} {last}{extra}", t.vault);
         }
     }
     if !s.repos.is_empty() {
@@ -402,7 +408,7 @@ fn print_status(s: &Status) {
                 .map(|b| format!("  busy: {b}"))
                 .unwrap_or_default();
             println!(
-                "  {:<20} {:<28} {:>5} archives  {check}{}{busy}",
+                "  {:<32} {:<40} {:>5} archives  {check}{}{busy}",
                 r.name,
                 r.location,
                 r.archives,

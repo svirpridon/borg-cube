@@ -37,19 +37,17 @@ cat > "$work/etc/config.toml" <<EOT
 [web]
 origin = "http://localhost:8484"
 
-[repos.laptop]
+[vault.localhost]
+path = "/srv/borg"
 
-[hosts.laptop]
-repos    = ["laptop"]
-ssh      = { user = "me", host = "client", host_key = "$client_key" }
-sources  = ["/home/me/data"]
-schedule = "manual"
-
-[hosts.slow]
-repos        = ["laptop"]
-ssh          = { user = "me", host = "client", host_key = "$client_key" }
-borg_command = ["slowborg"]
-sources      = ["/home/me/slowdata"]
+[backup.laptop]
+vaults       = ["localhost"]
+user         = "me"
+host         = "client"
+host_key     = "$client_key"
+borg_command = ["slowborg"]            # uploads slowly, so a stop catches a create
+mount_command = ["borg"]
+sources      = ["/home/me/data", "/home/me/slowdata"]
 schedule     = "manual"
 EOT
 
@@ -71,7 +69,7 @@ check "idle" wait_idle 120
 
 step "podman stop during a create"
 x bc-client sh -c 'mkdir -p /home/me/slowdata && head -c 20000000 /dev/urandom > /home/me/slowdata/a && chown -R me:me /home/me/slowdata'
-id=$(msg run slow --json | run_ids)
+id=$(msg run laptop --json | run_ids)
 check "create running ($id)" wait_for_create "$id"
 sleep 2
 podman stop -t 60 bc-server >/dev/null
@@ -90,7 +88,7 @@ out=$(msg mount laptop --json)
 check "mounted" grep -q '"mounted":true' <<<"$out"
 podman stop -t 60 bc-server >/dev/null
 check "exit 0" test "$(podman inspect bc-server --format '{{.State.ExitCode}}')" = 0
-check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
+check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/localhost"
 clean_both_ends "after stop during a mount" server-stopped
 
 finish M8

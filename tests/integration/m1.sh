@@ -14,7 +14,7 @@
 source "$(dirname "$0")/lib.sh"
 
 build
-machines laptop laptop-offsite slow
+machines laptop slow badkey
 client_data 64
 
 cat > "$work/etc/config.toml" <<EOF
@@ -23,28 +23,36 @@ exclude = ["*.skip"]
 [web]
 origin = "http://localhost:8484"
 
-[repos.laptop]
-[repos.laptop-offsite]
-remote = { user = "borg", host = "offsite", path = "/home/borg/repos/laptop", host_key = "$offsite_key" }
-[repos.slow]
+[vault.localhost]
+path = "/srv/borg"
+[vault.offsite]
+user     = "borg"
+path     = "/home/borg/repos"
+host_key = "$offsite_key"
 
-[hosts.laptop]
-repos    = ["laptop", "laptop-offsite"]
-ssh      = { user = "me", host = "client", host_key = "$client_key" }
+[backup.laptop]
+vaults   = ["localhost", "offsite"]
+user     = "me"
+host     = "client"
+host_key = "$client_key"
 sources  = ["/home/me/data"]
 exclude  = ["*.tmp"]
 schedule = "manual"
 
-[hosts.slow]
-repos        = ["slow"]
-ssh          = { user = "me", host = "client", host_key = "$client_key" }
+[backup.slow]
+vaults       = ["localhost"]
+user         = "me"
+host         = "client"
+host_key     = "$client_key"
 borg_command = ["slowborg"]
 sources      = ["/home/me/data"]
 schedule     = "manual"
 
-[hosts.badkey]                    # the offsite machine's key: must be refused
-repos    = ["slow"]
-ssh      = { user = "me", host = "client", host_key = "$offsite_key" }
+[backup.badkey]                   # the offsite machine's key: must be refused
+vaults   = ["localhost"]
+user     = "me"
+host     = "client"
+host_key = "$offsite_key"
 sources  = ["/home/me/data"]
 schedule = "manual"
 EOF
@@ -57,7 +65,7 @@ check "the socket speaks one line of JSON" sh -c \
 check "validate --print shows resolved defaults" sh -c "podman exec bc-server borg-cube validate --print | grep -q 'probe_every = \"15m\"'"
 
 step "init repos (msg init)"
-for r in laptop slow laptop-offsite; do
+for r in "laptop localhost" "slow localhost" "laptop offsite"; do
   check "init $r" sh -c "podman exec bc-server borg-cube msg init $r --wait >/dev/null"
 done
 
@@ -73,19 +81,19 @@ wait_idle
 runs=$(msg runs --host laptop --json)
 check "two creates, both succeeded with warnings (unreadable file)" \
   test "$(grep -o '"kind":"create","started":[0-9]*,"ended":[0-9]*,"status":"SucceededWithWarnings"' <<<"$runs" | wc -l)" = 2
-files=$(server_borg laptop 'list --short ::$(borg list --short --last 1)')
+files=$(server_borg laptop@localhost 'list --short ::$(borg list --short --last 1)')
 check "local archive has the client's files" grep -q 'sub/hello.txt' <<<"$files"
 check "global exclude applied (*.skip)" bash -c "! grep -q junk.skip <<<'$files'"
 check "host exclude applied (*.tmp)" bash -c "! grep -q x.tmp <<<'$files'"
-check "archive is named after the host" grep -q '^laptop-' <<<"$(server_borg laptop list --short)"
-n2=$(server_borg laptop-offsite list --short | wc -l)
+check "archive is named after the host" grep -q '^laptop-' <<<"$(server_borg laptop@localhost list --short)"
+n2=$(server_borg laptop@offsite list --short | wc -l)
 check "offsite repo has an archive" test "$n2" -ge 1
 check "status shows last success for both targets" \
   test "$(msg status --json | grep -o '"last_success":[0-9]' | wc -l)" = 2
 
 step "wrong host key"
 if msg run badkey --wait >/dev/null 2>&1; then bad "run with a wrong host key succeeded"; else ok "run failed"; fi
-check "error names the host key mismatch" sh -c "podman exec bc-server borg-cube msg runs --host badkey --json | grep -q 'host key mismatch for borg-cube.host.badkey'"
+check "error names the host key mismatch" sh -c "podman exec bc-server borg-cube msg runs --host badkey --json | grep -q 'host key mismatch for borg-cube.backup.badkey'"
 
 step "cancel mid-run"
 id=$(msg run slow --json | grep -o '"runs":\["[^"]*' | cut -d'"' -f4)
@@ -123,7 +131,7 @@ check "no private key on the client" bash -c "test -z \"\$(podman exec bc-client
 
 step "delete runs (msg delete-runs)"
 if msg run laptop --wait >/dev/null 2>&1; then ok "second backup of laptop"; else bad "second backup of laptop failed"; fi
-ids=$(msg runs --host laptop --repo laptop --json | grep -o '"id":"[^"]*","host":"laptop","repo":"laptop","kind":"create"' | cut -d'"' -f4)
+ids=$(msg runs --host laptop --repo laptop@localhost --json | grep -o '"id":"[^"]*","host":"laptop","repo":"laptop@localhost","kind":"create"' | cut -d'"' -f4)
 newest=$(head -1 <<<"$ids"); older=$(sed -n 2p <<<"$ids")
 check "two laptop → laptop creates ($older, $newest)" test -n "$older"
 check "the newest is kept" sh -c "! podman exec bc-server borg-cube msg delete-runs $newest 2>&1 >/dev/null"

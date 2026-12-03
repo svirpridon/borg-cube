@@ -13,8 +13,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::paths;
-
 // ---------------------------------------------------------------- types
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,10 +31,17 @@ pub struct Config {
     )]
     pub keep_runs: Option<Duration>,
     pub web: Web,
-    #[serde(default)]
-    pub repos: BTreeMap<String, Repo>,
-    #[serde(default)]
+    /// `[vault.<name>]`: where repos live. `localhost` is the server's own
+    /// disk; any other name is a machine reached over ssh.
+    #[serde(default, rename = "vault")]
+    pub vaults: BTreeMap<String, Vault>,
+    /// `[backup.<name>]`: the machines backed up.
+    #[serde(default, rename = "backup")]
     pub hosts: BTreeMap<String, Host>,
+    /// One repo per (backup, vault) pair, keyed `<backup>@<vault>` (built
+    /// by `finish`).
+    #[serde(skip)]
+    pub repos: BTreeMap<String, Repo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,20 +51,44 @@ pub struct Web {
     pub origin: String,
 }
 
+/// The vault name for the server's own disk.
+pub const LOCALHOST: &str = "localhost";
+
+/// The id of the repo for backup `host` in `vault`.
+pub fn repo_id(host: &str, vault: &str) -> String {
+    format!("{host}@{vault}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Repo {
+pub struct Vault {
     /// The table's key (set by `finish`).
-    #[serde(skip_deserializing)]
+    #[serde(skip)]
     pub name: String,
-    /// Local (`/srv/borg/<name>`, set by `finish`) unless the TOML has
-    /// `remote = {…}`.
+    /// The root the repos go in, one directory per backup host. Required
+    /// for `localhost` (a path in the container); for a remote vault, as
+    /// the vault's ssh login sees it (relative: to its home; default: the
+    /// home itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    // ssh, for remote vaults only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Default: the table's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borg_path: Option<String>,
     #[serde(
-        rename(deserialize = "remote"),
-        default = "RepoLocation::local",
-        deserialize_with = "de::remote"
+        rename = "host_key",
+        default,
+        deserialize_with = "de::host_keys",
+        skip_serializing_if = "Vec::is_empty"
     )]
-    pub location: RepoLocation,
+    pub host_keys: Vec<String>,
+    // settings of every repo in the vault
     #[serde(default = "yes")]
     pub append_only: bool,
     #[serde(default = "compression", deserialize_with = "de::non_empty")]
@@ -70,6 +99,26 @@ pub struct Repo {
     pub check_schedule: String,
 }
 
+impl Vault {
+    pub fn is_local(&self) -> bool {
+        self.name == LOCALHOST
+    }
+}
+
+/// One backup host's repo in one vault (derived, not in the TOML).
+#[derive(Debug, Clone, Serialize)]
+pub struct Repo {
+    /// `<host>@<vault>`.
+    pub name: String,
+    pub host: String,
+    pub vault: String,
+    pub location: RepoLocation,
+    pub append_only: bool,
+    pub compression: String,
+    pub retention: Retention,
+    pub check_schedule: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepoLocation {
@@ -77,33 +126,15 @@ pub enum RepoLocation {
     Remote(Remote),
 }
 
-impl RepoLocation {
-    fn local() -> RepoLocation {
-        RepoLocation::Local {
-            path: PathBuf::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A remote vault's ssh login, and the repo's path there.
+#[derive(Debug, Clone, Serialize)]
 pub struct Remote {
-    #[serde(deserialize_with = "de::non_empty")]
     pub user: String,
-    #[serde(deserialize_with = "de::non_empty")]
     pub host: String,
-    #[serde(default = "ssh_port")]
     pub port: u16,
-    /// As the repo host sees it; relative paths are relative to the home.
-    #[serde(deserialize_with = "de::non_empty")]
+    /// As the vault's login sees it; relative paths are relative to the home.
     pub path: String,
-    #[serde(default = "borg")]
     pub borg_path: String,
-    #[serde(
-        rename(deserialize = "host_key"),
-        default,
-        deserialize_with = "de::host_keys"
-    )]
     pub host_keys: Vec<String>,
 }
 
@@ -160,11 +191,24 @@ pub struct WakeOnLan {
 #[serde(deny_unknown_fields)]
 pub struct Host {
     /// The table's key (set by `finish`).
-    #[serde(skip_deserializing)]
+    #[serde(skip)]
     pub name: String,
+    #[serde(deserialize_with = "de::non_empty")]
+    pub user: String,
+    /// Default: the table's key.
     #[serde(default)]
+    pub host: String,
+    #[serde(default = "ssh_port")]
+    pub port: u16,
+    #[serde(rename = "host_key", default, deserialize_with = "de::host_keys")]
+    pub host_keys: Vec<String>,
+    /// The vaults it backs up to, in order.
+    #[serde(default)]
+    pub vaults: Vec<String>,
+    /// The ids of its repos, one per vault, in the same order (set by
+    /// `finish`).
+    #[serde(skip)]
     pub repos: Vec<String>,
-    pub ssh: Ssh,
     #[serde(default, deserialize_with = "de::abs_paths")]
     pub sources: Vec<String>,
     /// The global list followed by the host's own (see `finish`).
@@ -183,7 +227,7 @@ pub struct Host {
     /// Empty in the TOML means the same as `borg_command` (see `finish`).
     #[serde(default, deserialize_with = "de::command")]
     pub mount_command: Vec<String>,
-    /// None means `<home of ssh.user>/borg-cube`, resolved on the client.
+    /// None means `<home of user>/borg-cube`, resolved on the client.
     #[serde(default, deserialize_with = "de::abs_path")]
     pub mount_point: Option<String>,
     #[serde(
@@ -197,33 +241,17 @@ pub struct Host {
     #[serde(default)]
     pub post_hook: Vec<String>,
     pub wake_on_lan: Option<WakeOnLan>,
-    /// Per-target schedules: repo -> cron, overriding `schedule`.
+    /// Per-target schedules: vault -> cron, overriding `schedule`.
     #[serde(default, deserialize_with = "de::cron_map")]
     pub schedules: BTreeMap<String, String>,
 }
 
 impl Host {
-    /// The schedule of one target (host, repo).
+    /// The schedule of one of the host's repos (by repo id).
     pub fn schedule_for(&self, repo: &str) -> &str {
-        self.schedules.get(repo).unwrap_or(&self.schedule)
+        let vault = repo.rsplit_once('@').map_or(repo, |(_, v)| v);
+        self.schedules.get(vault).unwrap_or(&self.schedule)
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Ssh {
-    #[serde(deserialize_with = "de::non_empty")]
-    pub user: String,
-    #[serde(deserialize_with = "de::non_empty")]
-    pub host: String,
-    #[serde(default = "ssh_port")]
-    pub port: u16,
-    #[serde(
-        rename(deserialize = "host_key"),
-        default,
-        deserialize_with = "de::host_keys"
-    )]
-    pub host_keys: Vec<String>,
 }
 
 // Fallbacks for keys the TOML leaves out.
@@ -305,7 +333,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     }
 }
 
-/// The keys `[defaults]` may set, for hosts and for repos.
+/// The keys `[defaults]` may set, for backups and for vaults.
 const HOST_DEFAULTS: &[&str] = &[
     "schedule",
     "probe_every",
@@ -317,7 +345,7 @@ const HOST_DEFAULTS: &[&str] = &[
 ];
 const REPO_DEFAULTS: &[&str] = &["append_only", "compression", "retention", "check_schedule"];
 
-/// Copy each `[defaults]` key into every host or repo table that doesn't
+/// Copy each `[defaults]` key into every backup or vault table that doesn't
 /// set it (a table value replaces the default as a whole). Returns the
 /// copied keys' paths, so an error in one can name `[defaults]`.
 fn apply_defaults(table: &mut toml::Table) -> Result<HashSet<String>, String> {
@@ -330,9 +358,9 @@ fn apply_defaults(table: &mut toml::Table) -> Result<HashSet<String>, String> {
     };
     for (key, value) in &defaults {
         let section = if HOST_DEFAULTS.contains(&key.as_str()) {
-            "hosts"
+            "backup"
         } else if REPO_DEFAULTS.contains(&key.as_str()) {
-            "repos"
+            "vault"
         } else {
             return Err(format!(
                 "defaults.{key}: not a setting [defaults] can hold (it takes: {}, {})",
@@ -376,27 +404,33 @@ fn located(e: &str, inherited: &HashSet<String>) -> String {
 }
 
 impl Config {
-    /// The hosts that back up into `repo`.
-    pub fn hosts_using(&self, repo: &str) -> Vec<String> {
-        (self.hosts.values())
-            .filter(|h| h.repos.iter().any(|r| r == repo))
-            .map(|h| h.name.clone())
-            .collect()
-    }
-
     /// What depends on the table keys or on other values.
     fn finish(&mut self) {
-        for (name, r) in &mut self.repos {
-            r.name = name.clone();
-            if let RepoLocation::Local { path } = &mut r.location {
-                *path = paths::repos_dir().join(name);
-            }
+        for (name, v) in &mut self.vaults {
+            v.name = name.clone();
         }
         for (name, h) in &mut self.hosts {
             h.name = name.clone();
+            if h.host.is_empty() {
+                h.host = name.clone();
+            }
             h.exclude = self.exclude.iter().chain(&h.exclude).cloned().collect();
             if h.mount_command.is_empty() {
                 h.mount_command = h.borg_command.clone();
+            }
+            h.repos = h.vaults.iter().map(|v| repo_id(name, v)).collect();
+            for v in h.vaults.iter().filter_map(|v| self.vaults.get(v)) {
+                let r = Repo {
+                    name: repo_id(name, &v.name),
+                    host: name.clone(),
+                    vault: v.name.clone(),
+                    location: location(v, name),
+                    append_only: v.append_only,
+                    compression: v.compression.clone(),
+                    retention: v.retention,
+                    check_schedule: v.check_schedule.clone(),
+                };
+                self.repos.insert(r.name.clone(), r);
             }
         }
     }
@@ -404,8 +438,8 @@ impl Config {
     /// What spans several values; every problem, each as "key: message".
     fn check(&self) -> Vec<String> {
         let mut err = Vec::new();
-        for (name, r) in &self.repos {
-            self.check_repo(&mut err, name, r);
+        for (name, v) in &self.vaults {
+            check_vault(&mut err, name, v);
         }
         for (name, h) in &self.hosts {
             self.check_host(&mut err, name, h);
@@ -413,48 +447,34 @@ impl Config {
         err
     }
 
-    fn check_repo(&self, err: &mut Vec<String>, name: &str, r: &Repo) {
-        let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
-        let key = format!("repos.{name}");
-        if let Some(e) = check_name(name) {
-            add(key.clone(), e);
-        }
-        if let RepoLocation::Remote(rem) = &r.location
-            && rem.host_keys.is_empty()
-        {
-            add(format!("{key}.remote.host_key"), keyscan_hint(&rem.host));
-        }
-        let k = r.retention;
-        if k.hourly + k.daily + k.weekly + k.monthly + k.yearly == 0 {
-            add(
-                format!("{key}.retention"),
-                "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly".into(),
-            );
-        }
-    }
-
     fn check_host(&self, err: &mut Vec<String>, name: &str, h: &Host) {
         let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
-        let key = format!("hosts.{name}");
+        let key = format!("backup.{}", toml_key(name));
         if let Some(e) = check_name(name) {
             add(key.clone(), e);
         }
-        if h.repos.is_empty() {
-            add(format!("{key}.repos"), "must list at least one repo".into());
+        if h.vaults.is_empty() {
+            add(
+                format!("{key}.vaults"),
+                "must list at least one vault".into(),
+            );
         }
-        for (i, r) in h.repos.iter().enumerate() {
-            if !self.repos.contains_key(r) {
-                add(format!("{key}.repos[{i}]"), format!("no repo named {r:?}"));
-            }
-            if h.repos[..i].contains(r) {
+        for (i, v) in h.vaults.iter().enumerate() {
+            if !self.vaults.contains_key(v) {
                 add(
-                    format!("{key}.repos[{i}]"),
-                    format!("{r:?} is listed twice"),
+                    format!("{key}.vaults[{i}]"),
+                    format!("no [vault.{}]", toml_key(v)),
+                );
+            }
+            if h.vaults[..i].contains(v) {
+                add(
+                    format!("{key}.vaults[{i}]"),
+                    format!("{v:?} is listed twice"),
                 );
             }
         }
-        if h.ssh.host_keys.is_empty() {
-            add(format!("{key}.ssh.host_key"), keyscan_hint(&h.ssh.host));
+        if h.host_keys.is_empty() {
+            add(format!("{key}.host_key"), keyscan_hint(&h.host));
         }
         if h.sources.is_empty() {
             add(
@@ -462,10 +482,10 @@ impl Config {
                 "must list at least one path".into(),
             );
         }
-        for repo in h.schedules.keys() {
-            if !h.repos.contains(repo) {
+        for vault in h.schedules.keys() {
+            if !h.vaults.contains(vault) {
                 add(
-                    format!("{key}.schedules.{repo}"),
+                    format!("{key}.schedules.{}", toml_key(vault)),
                     "is not one of the host's repos".into(),
                 );
             }
@@ -473,14 +493,116 @@ impl Config {
     }
 }
 
-/// Host and repo names end up in secret names, file names and ssh aliases.
+/// Where the repo of backup `host` lives in vault `v`: a directory named
+/// after the host under the vault's root.
+fn location(v: &Vault, host: &str) -> RepoLocation {
+    let root = v.path.clone().unwrap_or_default();
+    if v.is_local() {
+        return RepoLocation::Local {
+            path: PathBuf::from(root).join(host),
+        };
+    }
+    let root = root.trim_end_matches('/');
+    RepoLocation::Remote(Remote {
+        user: v.user.clone().unwrap_or_default(),
+        host: v.host.clone().unwrap_or_else(|| v.name.clone()),
+        port: v.port.unwrap_or_else(ssh_port),
+        path: if root.is_empty() {
+            host.to_string()
+        } else {
+            format!("{root}/{host}")
+        },
+        borg_path: v.borg_path.clone().unwrap_or_else(borg),
+        host_keys: v.host_keys.clone(),
+    })
+}
+
+fn check_vault(err: &mut Vec<String>, name: &str, v: &Vault) {
+    let mut add = |key: String, msg: String| err.push(format!("{key}: {msg}"));
+    let key = format!("vault.{}", toml_key(name));
+    if let Some(e) = check_name(name) {
+        add(key.clone(), e);
+    }
+    if v.is_local() {
+        match &v.path {
+            None => add(
+                format!("{key}.path"),
+                "required: the directory (in the container) the local repos go in".into(),
+            ),
+            Some(p) if !p.starts_with('/') => {
+                add(format!("{key}.path"), "must be an absolute path".into())
+            }
+            _ => {}
+        }
+        let ssh_keys = [
+            ("user", v.user.is_some()),
+            ("host", v.host.is_some()),
+            ("port", v.port.is_some()),
+            ("borg_path", v.borg_path.is_some()),
+            ("host_key", !v.host_keys.is_empty()),
+        ];
+        for (k, set) in ssh_keys {
+            if set {
+                add(
+                    format!("{key}.{k}"),
+                    "not used: localhost is the server's own disk, not reached over ssh".into(),
+                );
+            }
+        }
+    } else {
+        if v.user.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            add(format!("{key}.user"), "required: the ssh login".into());
+        }
+        if v.host.as_deref().is_some_and(|h| h.trim().is_empty()) {
+            add(format!("{key}.host"), "must not be empty".into());
+        }
+        if v.path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            add(
+                format!("{key}.path"),
+                "must not be empty (leave it out for the home directory)".into(),
+            );
+        }
+        if v.host_keys.is_empty() {
+            add(
+                format!("{key}.host_key"),
+                keyscan_hint(v.host.as_deref().unwrap_or(name)),
+            );
+        }
+    }
+    let k = v.retention;
+    if k.hourly + k.daily + k.weekly + k.monthly + k.yearly == 0 {
+        add(
+            format!("{key}.retention"),
+            "keeps nothing: set at least one of hourly, daily, weekly, monthly, yearly".into(),
+        );
+    }
+}
+
+/// A table key as TOML writes it in a dotted path: quoted if it has a dot.
+fn toml_key(name: &str) -> String {
+    if name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        name.to_string()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+/// Backup and vault names are DNS-like; they end up in secret names,
+/// directory names, repo ids (`<backup>@<vault>`) and ssh aliases.
 fn check_name(name: &str) -> Option<String> {
     let ok = !name.is_empty()
-        && !name.starts_with('-')
+        && !name.starts_with(['-', '.'])
+        && !name.contains("..")
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    (!ok).then(|| "name must match [a-z0-9-]+ (it names secrets and files)".into())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    (!ok).then(|| {
+        "name must be lowercase letters, digits, '-' and '.' (it names secrets and directories)"
+            .into()
+    })
 }
 
 fn keyscan_hint(hostname: &str) -> String {
@@ -498,8 +620,6 @@ mod de {
 
     use serde::de::{Deserialize, Deserializer, Error};
     use webauthn_rs::prelude::Url;
-
-    use super::{Remote, RepoLocation};
 
     fn read<'de, D, T, U>(d: D, check: impl FnOnce(T) -> Result<U, String>) -> Result<U, D::Error>
     where
@@ -593,10 +713,6 @@ mod de {
             require(p.starts_with('/'), "must be an absolute path")?;
             Ok(Some(p))
         })
-    }
-
-    pub fn remote<'de, D: Deserializer<'de>>(d: D) -> Result<RepoLocation, D::Error> {
-        Remote::deserialize(d).map(RepoLocation::Remote)
     }
 
     pub fn origin<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -707,19 +823,25 @@ exclude = ["/home/*/.cache", "*.tmp"]
 [web]
 origin = "https://backup.example.com"
 
-[repos.laptop]
+[vault.localhost]
+path = "/srv/borg"
 
-[repos.laptop-offsite]
-remote = {{ user = "zh1234", host = "zh1234.rsync.net", path = "borg/laptop", borg_path = "borg14", host_key = "{KEY}" }}
+[vault."zh1234.rsync.net"]
+user      = "zh1234"
+borg_path = "borg14"
+host_key  = "{KEY}"
 
-[hosts.laptop]
-repos   = ["laptop", "laptop-offsite"]
-ssh     = {{ user = "backup", host = "laptop.lan", host_key = "{KEY} comment@here" }}
-sources = ["/home"]
-exclude = ["/home/*/Downloads"]
+[backup."laptop.lan"]
+vaults   = ["localhost", "zh1234.rsync.net"]
+user     = "backup"
+host_key = "{KEY} comment@here"
+sources  = ["/home"]
+exclude  = ["/home/*/Downloads"]
 "#
         )
     }
+
+    const LAPTOP: &str = "[backup.\"laptop.lan\"]";
 
     fn errors(text: &str) -> Vec<String> {
         parse(text).unwrap_err().0
@@ -728,52 +850,153 @@ exclude = ["/home/*/Downloads"]
     #[test]
     fn minimal_config_resolves_with_defaults() {
         let c = parse(&minimal()).unwrap();
-        let h = &c.hosts["laptop"];
+        let h = &c.hosts["laptop.lan"];
+        assert_eq!(h.host, "laptop.lan", "ssh host defaults to the key");
+        assert_eq!(h.port, 22);
+        assert_eq!(h.host_keys, vec![KEY.to_string()], "comment dropped");
         assert_eq!(h.schedule, "0 * * * *");
         assert_eq!(h.probe_every, Duration::from_secs(15 * 60));
         assert_eq!(h.mount_max, Duration::from_secs(4 * 3600));
         assert_eq!(h.borg_command, vec!["borg"]);
         assert_eq!(h.mount_command, h.borg_command);
-        assert_eq!(h.ssh.port, 22);
-        assert_eq!(h.ssh.host_keys, vec![KEY.to_string()], "comment dropped");
+        assert_eq!(
+            h.repos,
+            ["laptop.lan@localhost", "laptop.lan@zh1234.rsync.net"]
+        );
 
-        let r = &c.repos["laptop"];
+        let r = &c.repos["laptop.lan@localhost"];
+        assert_eq!(
+            (r.host.as_str(), r.vault.as_str()),
+            ("laptop.lan", "localhost")
+        );
         assert!(r.append_only);
         assert_eq!(r.compression, "zstd,6");
         assert_eq!(r.check_schedule, "0 3 * * 0");
-        assert_eq!(
-            r.retention,
-            Retention {
-                hourly: 24,
-                daily: 7,
-                weekly: 4,
-                monthly: 12,
-                yearly: 5
-            }
-        );
-        assert!(
-            matches!(&r.location, RepoLocation::Local { path } if path.ends_with("srv/borg/laptop"))
-        );
+        assert_eq!(r.retention, Retention::default());
+        assert_eq!(r.serve_path(), "/srv/borg/laptop.lan");
+        assert!(matches!(&r.location, RepoLocation::Local { .. }));
 
-        let off = &c.repos["laptop-offsite"];
+        let off = &c.repos["laptop.lan@zh1234.rsync.net"];
         let RepoLocation::Remote(rem) = &off.location else {
             panic!()
         };
+        assert_eq!(rem.host, "zh1234.rsync.net", "ssh host defaults to the key");
+        assert_eq!(rem.user, "zh1234");
+        assert_eq!(rem.port, 22);
         assert_eq!(rem.borg_path, "borg14");
         assert_eq!(
-            off.check_schedule, "0 3 * * 0",
-            "remote repos also check weekly"
+            off.serve_path(),
+            "laptop.lan",
+            "no path: the login's home, one directory per backup"
         );
-        assert_eq!(off.serve_path(), "borg/laptop");
+        assert_eq!(
+            off.check_schedule, "0 3 * * 0",
+            "remote vaults also check weekly"
+        );
+        assert_eq!(c.repos.len(), 2);
+    }
+
+    #[test]
+    fn repo_paths_are_the_vault_root_plus_the_backup_name() {
+        let c = parse(&minimal().replace(
+            "borg_path = \"borg14\"",
+            "borg_path = \"borg14\"\npath = \"borg/\"\nhost = \"10.0.0.9\"\nport = 2222",
+        ))
+        .unwrap();
+        let off = &c.repos["laptop.lan@zh1234.rsync.net"];
+        assert_eq!(off.serve_path(), "borg/laptop.lan");
+        let RepoLocation::Remote(rem) = &off.location else {
+            panic!()
+        };
+        assert_eq!((rem.host.as_str(), rem.port), ("10.0.0.9", 2222));
+    }
+
+    #[test]
+    fn no_local_vault_means_no_local_backups() {
+        let c = parse(
+            &minimal()
+                .replace("[vault.localhost]\npath = \"/srv/borg\"\n", "")
+                .replace("[\"localhost\", ", "["),
+        )
+        .unwrap();
+        assert_eq!(
+            c.repos.keys().collect::<Vec<_>>(),
+            ["laptop.lan@zh1234.rsync.net"]
+        );
+        let e = errors(&minimal().replace("[vault.localhost]\npath = \"/srv/borg\"\n", ""));
+        assert!(
+            e.iter()
+                .any(|x| x == "backup.\"laptop.lan\".vaults[0]: no [vault.localhost]"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn local_vault_rules() {
+        let e = errors(&minimal().replace("path = \"/srv/borg\"", ""));
+        assert!(e[0].starts_with("vault.localhost.path: required"), "{e:?}");
+        let e = errors(&minimal().replace("path = \"/srv/borg\"", "path = \"srv/borg\""));
+        assert!(
+            e[0].starts_with("vault.localhost.path: must be an absolute path"),
+            "{e:?}"
+        );
+        let e = errors(&minimal().replace(
+            "path = \"/srv/borg\"",
+            "path = \"/srv/borg\"\nuser = \"x\"\nborg_path = \"b\"",
+        ));
+        assert!(
+            e.iter()
+                .any(|x| x.starts_with("vault.localhost.user: not used")),
+            "{e:?}"
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.starts_with("vault.localhost.borg_path: not used")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn remote_vault_needs_a_user_and_a_host_key() {
+        let e = errors(
+            &minimal()
+                .replace("user      = \"zh1234\"\n", "")
+                .replace(&format!("host_key  = \"{KEY}\"\n"), ""),
+        );
+        assert!(
+            e.contains(&"vault.\"zh1234.rsync.net\".user: required: the ssh login".to_string()),
+            "{e:?}"
+        );
+        assert!(
+            e.iter().any(
+                |x| x.starts_with("vault.\"zh1234.rsync.net\".host_key: required")
+                    && x.contains("borg-cube keyscan zh1234.rsync.net")
+            ),
+            "{e:?}"
+        );
     }
 
     #[test]
     fn global_and_host_excludes_are_added_together() {
         let c = parse(&minimal()).unwrap();
         assert_eq!(
-            c.hosts["laptop"].exclude,
+            c.hosts["laptop.lan"].exclude,
             vec!["/home/*/.cache", "*.tmp", "/home/*/Downloads"]
         );
+    }
+
+    #[test]
+    fn repo_settings_come_from_the_vault() {
+        let c = parse(&minimal().replace(
+            "borg_path = \"borg14\"",
+            "borg_path = \"borg14\"\nretention = { daily = 30 }\nappend_only = false",
+        ))
+        .unwrap();
+        let off = &c.repos["laptop.lan@zh1234.rsync.net"];
+        assert_eq!(off.retention.daily, 30);
+        assert_eq!(off.retention.hourly, 0);
+        assert!(!off.append_only);
+        assert!(c.repos["laptop.lan@localhost"].append_only);
     }
 
     #[test]
@@ -784,7 +1007,7 @@ exclude = ["/home/*/Downloads"]
         );
         let c = parse(&text).unwrap();
         assert_eq!(
-            c.repos["laptop"].retention,
+            c.repos["laptop.lan@localhost"].retention,
             Retention {
                 hourly: 0,
                 daily: 30,
@@ -793,75 +1016,64 @@ exclude = ["/home/*/Downloads"]
                 yearly: 0
             }
         );
-        assert_eq!(c.hosts["laptop"].borg_command, vec!["nice", "borg"]);
-        assert_eq!(c.hosts["laptop"].schedule, "0 */6 * * *");
+        assert_eq!(c.hosts["laptop.lan"].borg_command, vec!["nice", "borg"]);
+        assert_eq!(c.hosts["laptop.lan"].schedule, "0 */6 * * *");
     }
 
     #[test]
     fn per_target_schedules() {
-        let c = parse(
-            r#"
-[web]
-origin = "https://b.example.com"
-[repos.a]
-[repos.b]
-[hosts.h]
-repos     = ["a", "b"]
-ssh       = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
-sources   = ["/home"]
-schedules = { b = "0 3 * * *" }
-"#,
-        )
-        .unwrap();
-        let h = &c.hosts["h"];
-        assert_eq!(h.schedule_for("a"), "0 * * * *");
-        assert_eq!(h.schedule_for("b"), "0 3 * * *");
+        let text = minimal().replace(
+            "sources  = [\"/home\"]",
+            "sources  = [\"/home\"]\nschedules = { \"zh1234.rsync.net\" = \"0 3 * * *\" }",
+        );
+        let c = parse(&text).unwrap();
+        let h = &c.hosts["laptop.lan"];
+        assert_eq!(h.schedule_for("laptop.lan@localhost"), "0 * * * *");
+        assert_eq!(h.schedule_for("laptop.lan@zh1234.rsync.net"), "0 3 * * *");
 
-        let e = parse(
-            r#"
-[web]
-origin = "https://b.example.com"
-[repos.a]
-[hosts.h]
-repos     = ["a"]
-ssh       = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
-sources   = ["/home"]
-schedules = { z = "0 3 * * *" }
-"#,
-        )
-        .unwrap_err()
-        .to_string();
+        let e = errors(&minimal().replace(
+            "sources  = [\"/home\"]",
+            "sources  = [\"/home\"]\nschedules = { z = \"0 3 * * *\" }",
+        ));
         assert!(
-            e.contains("hosts.h.schedules.z: is not one of the host's repos"),
-            "{e}"
+            e.contains(&"backup.\"laptop.lan\".schedules.z: is not one of the host's repos".into()),
+            "{e:?}"
         );
     }
 
     #[test]
     fn retention_must_keep_something() {
-        let e = parse(
-            "[web]\norigin = \"https://b.example.com\"\n[repos.r]\nretention = { daily = 0 }\n",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(e.contains("repos.r.retention: keeps nothing"), "{e}");
+        let e = errors(&minimal().replace(
+            "path = \"/srv/borg\"",
+            "path = \"/srv/borg\"\nretention = { daily = 0 }",
+        ));
+        assert!(
+            e[0].starts_with("vault.localhost.retention: keeps nothing"),
+            "{e:?}"
+        );
     }
 
     #[test]
     fn unknown_keys_are_errors() {
         let e = errors(&minimal().replace(
-            "sources = [\"/home\"]",
-            "sources = [\"/home\"]\nsorces = []",
+            "sources  = [\"/home\"]",
+            "sources  = [\"/home\"]\nsorces = []",
         ));
         assert!(e[0].contains("sorces"), "{e:?}");
+        // the old layout says what's wrong
+        let e = errors(&minimal().replace("[backup.", "[hosts."));
+        assert!(e[0].contains("unknown field `hosts`"), "{e:?}");
     }
 
     #[test]
     fn missing_host_key_suggests_keyscan() {
-        let text = minimal().replace(&format!(", host_key = \"{KEY} comment@here\""), "");
+        let text = minimal().replace(&format!("host_key = \"{KEY} comment@here\""), "");
         let e = errors(&text);
         assert_eq!(e.len(), 1, "{e:?}");
-        assert!(e[0].starts_with("hosts.laptop.ssh.host_key: required"));
+        assert!(
+            e[0].starts_with("backup.\"laptop.lan\".host_key: required"),
+            "{e:?}"
+        );
         assert!(e[0].contains("borg-cube keyscan laptop.lan"));
     }
 
@@ -869,19 +1081,19 @@ schedules = { z = "0 3 * * *" }
     fn problems_across_values_are_all_reported() {
         let text = minimal()
             .replace(
-                "repos   = [\"laptop\", \"laptop-offsite\"]",
-                "repos = [\"laptop\", \"nope\", \"laptop\"]\nschedules = { other = \"0 3 * * *\" }",
+                "vaults   = [\"localhost\", \"zh1234.rsync.net\"]",
+                "vaults = [\"localhost\", \"nope\", \"localhost\"]\nschedules = { other = \"0 3 * * *\" }",
             )
             .replace(
-                "[repos.laptop]",
-                "[repos.laptop]\nretention = { daily = 0 }",
+                "path = \"/srv/borg\"",
+                "path = \"/srv/borg\"\nretention = { daily = 0 }",
             );
         let joined = errors(&text).join("\n");
         for want in [
-            "hosts.laptop.repos[1]: no repo named \"nope\"",
-            "hosts.laptop.repos[2]: \"laptop\" is listed twice",
-            "hosts.laptop.schedules.other: is not one of the host's repos",
-            "repos.laptop.retention: keeps nothing",
+            "backup.\"laptop.lan\".vaults[1]: no [vault.nope]",
+            "backup.\"laptop.lan\".vaults[2]: \"localhost\" is listed twice",
+            "backup.\"laptop.lan\".schedules.other: is not one of the host's repos",
+            "vault.localhost.retention: keeps nothing",
         ] {
             assert!(joined.contains(want), "missing {want:?} in:\n{joined}");
         }
@@ -890,39 +1102,44 @@ schedules = { z = "0 3 * * *" }
     #[test]
     fn a_bad_value_names_its_key() {
         let bad = |from: &str, to: &str| errors(&minimal().replace(from, to)).join("\n");
-        let e = bad("sources = [\"/home\"]", "sources = [\"home\"]");
+        let e = bad("sources  = [\"/home\"]", "sources = [\"home\"]");
         assert!(
-            e.starts_with("hosts.laptop.sources: \"home\": must be an absolute path"),
+            e.contains("sources: \"home\": must be an absolute path"),
             "{e}"
         );
+        assert!(e.starts_with("backup."), "{e}");
         let e = bad(
-            "sources = [\"/home\"]",
+            "sources  = [\"/home\"]",
             "sources = [\"/home\"]\nmount_max = \"soon\"",
         );
-        assert!(e.starts_with("hosts.laptop.mount_max: \"soon\""), "{e}");
+        assert!(e.contains("mount_max: \"soon\""), "{e}");
     }
 
     #[test]
     fn a_bad_default_names_defaults() {
         let e = errors(&minimal().replace("[web]", "[defaults]\nschedule = \"hourly\"\n\n[web]"));
         assert!(
-            e[0].starts_with(
-                "defaults.schedule (used by hosts.laptop): \"hourly\": needs 5 fields"
-            ),
+            e[0].starts_with("defaults.schedule (used by backup."),
             "{e:?}"
         );
+        assert!(e[0].contains("\"hourly\": needs 5 fields"), "{e:?}");
         let e = errors(&minimal().replace("[web]", "[defaults]\nsources = []\n\n[web]"));
         assert!(e[0].starts_with("defaults.sources: not a setting"), "{e:?}");
     }
 
     #[test]
     fn names_must_be_safe() {
-        let e = errors(&minimal().replace("[repos.laptop]", "[repos.Laptop]"));
-        assert!(
-            e.iter()
-                .any(|x| x.starts_with("repos.Laptop: name must match")),
-            "{e:?}"
-        );
+        for bad in [
+            "Laptop", ".laptop", "-laptop", "lap..top", "lap@top", "lap top",
+        ] {
+            let e = errors(&minimal().replace(LAPTOP, &format!("[backup.\"{bad}\"]")));
+            assert!(
+                e.iter().any(|x| x.contains("name must be lowercase")),
+                "{bad}: {e:?}"
+            );
+        }
+        assert!(check_name("pc.localdomain").is_none());
+        assert!(check_name("zh1234.rsync.net").is_none());
     }
 
     #[test]
@@ -948,8 +1165,8 @@ schedules = { z = "0 3 * * *" }
     #[test]
     fn cron_needs_five_fields() {
         let e = errors(&minimal().replace(
-            "sources = [\"/home\"]",
-            "sources = [\"/home\"]\nschedule = \"0 0 * * * *\"",
+            "sources  = [\"/home\"]",
+            "sources  = [\"/home\"]\nschedule = \"0 0 * * * *\"",
         ));
         assert!(e[0].contains("needs 5 fields"), "{e:?}");
     }
@@ -975,6 +1192,20 @@ schedules = { z = "0 3 * * *" }
         assert_eq!(again.keep_runs, c.keep_runs, "{line} reads back");
         let e = errors(&format!("keep_runs = \"0s\"\n{}", minimal()));
         assert!(e[0].contains("keep_runs"), "{e:?}");
+    }
+
+    #[test]
+    fn the_example_config_is_valid() {
+        let text = include_str!("../examples/config.toml").replace("AAAAC3Nza…", "AAAAC3Nza");
+        let c = parse(&text).unwrap();
+        assert_eq!(
+            c.repos.keys().collect::<Vec<_>>(),
+            [
+                "desktop.lan@localhost",
+                "laptop.lan@localhost",
+                "laptop.lan@zh1234.rsync.net"
+            ]
+        );
     }
 
     #[test]

@@ -426,9 +426,19 @@ mod tests {
             r#"
 [web]
 origin = "https://b.example.com"
-[repos.laptop]
-[repos.off]
-remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path = "borg14", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+[vault.localhost]
+path = "/srv/borg"
+[vault.off]
+user = "zh1"
+host = "zh1.rsync.net"
+path = "borg"
+borg_path = "borg14"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+[backup.laptop]
+vaults = ["localhost", "off"]
+user = "me"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources = ["/home"]
 "#,
         )
         .unwrap()
@@ -437,9 +447,12 @@ remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path
     #[test]
     fn server_urls() {
         let c = cfg();
-        assert!(server_repo_url(&c.repos["laptop"]).ends_with("/srv/borg/laptop"));
         assert_eq!(
-            server_repo_url(&c.repos["off"]),
+            server_repo_url(&c.repos["laptop@localhost"]),
+            "/srv/borg/laptop"
+        );
+        assert_eq!(
+            server_repo_url(&c.repos["laptop@off"]),
             "ssh://zh1@zh1.rsync.net:22/./borg/laptop"
         );
     }
@@ -447,16 +460,16 @@ remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path
     #[test]
     fn server_env_for_remote() {
         let c = cfg();
-        let env = server_env(&c.repos["off"], "pw");
+        let env = server_env(&c.repos["laptop@off"], "pw");
         let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         assert_eq!(get("BORG_PASSPHRASE").as_deref(), Some("pw"));
         assert_eq!(get("BORG_REMOTE_PATH").as_deref(), Some("borg14"));
         let rsh = get("BORG_RSH").unwrap();
         assert!(rsh.starts_with("ssh -F /dev/null"), "{rsh}");
-        assert!(rsh.contains("HostKeyAlias=borg-cube.repo.off"), "{rsh}");
+        assert!(rsh.contains("HostKeyAlias=borg-cube.vault.off"), "{rsh}");
         assert!(!rsh.contains("-p 22"), "borg adds the port itself: {rsh}");
         // local repos need no ssh
-        let env = server_env(&c.repos["laptop"], "pw");
+        let env = server_env(&c.repos["laptop@localhost"], "pw");
         assert!(!env.iter().any(|(k, _)| k == "BORG_RSH"));
     }
 
@@ -476,23 +489,23 @@ remote = { user = "zh1", host = "zh1.rsync.net", path = "borg/laptop", borg_path
     #[test]
     fn local_serve_is_restricted_and_append_only() {
         let c = cfg();
-        let a = serve_argv(&c.repos["laptop"]);
+        let a = serve_argv(&c.repos["laptop@localhost"]);
         assert_eq!(a[0], "borg");
         assert_eq!(
             a[1..3],
             ["serve".to_string(), "--restrict-to-repository".into()]
         );
-        assert!(a[3].ends_with("/srv/borg/laptop"));
+        assert_eq!(a[3], "/srv/borg/laptop");
         assert_eq!(a[4], "--append-only");
     }
 
     #[test]
     fn remote_serve_goes_through_server_ssh() {
         let c = cfg();
-        let a = serve_argv(&c.repos["off"]);
+        let a = serve_argv(&c.repos["laptop@off"]);
         let s = a.join(" ");
         assert_eq!(a[0], "ssh");
-        assert!(s.contains("HostKeyAlias=borg-cube.repo.off"), "{s}");
+        assert!(s.contains("HostKeyAlias=borg-cube.vault.off"), "{s}");
         assert!(s.contains("StrictHostKeyChecking=yes"));
         assert!(
             s.ends_with(

@@ -4,7 +4,7 @@
 #
 # Create the secrets first (see README.md):
 #   podman secret create borg-cube-ssh-key ./id_ed25519
-#   podman secret create borg-cube-passphrase-laptop ./laptop.pass
+#   podman secret create borg-cube-passphrase-laptop.lan ./laptop.pass   (one per [backup.…])
 
 [Unit]
 Description=borg-cube backup server
@@ -22,13 +22,13 @@ Environment=TZ=Europe/Berlin
 # bind mount can keep showing the old file. Restart after editing.
 Volume=%h/borg-cube/etc:/etc/borg-cube:ro,Z
 Volume=borg-cube-state:/var/lib/borg-cube
+# The local vault: [vault.localhost] path = "/srv/borg".
 Volume=%h/borg-cube/repos:/srv/borg:Z
 Tmpfs=/run/borg-cube:rw,mode=0700
 # ssh refuses a key others can read; secrets are mounted 0444 by default.
 Secret=borg-cube-ssh-key,mode=0400
-Secret=borg-cube-passphrase-laptop
-Secret=borg-cube-passphrase-laptop-offsite
-Secret=borg-cube-passphrase-desktop
+Secret=borg-cube-passphrase-laptop.lan
+Secret=borg-cube-passphrase-desktop.lan
 HealthCmd=borg-cube msg health
 HealthOnFailure=kill
 # Give running backups time to checkpoint (the daemon caps itself at 45 s).

@@ -18,25 +18,30 @@ cat > "$work/etc/config.toml" <<EOT
 [web]
 origin = "http://localhost:8484"
 
-[repos.laptop]
-[repos.rootbox]
-[repos.sudobox]
+[vault.localhost]
+path = "/srv/borg"
 
-[hosts.laptop]                    # plain user
-repos    = ["laptop"]
-ssh      = { user = "me", host = "client", host_key = "$client_key" }
+[backup.laptop]                   # plain user
+vaults   = ["localhost"]
+user     = "me"
+host     = "client"
+host_key = "$client_key"
 sources  = ["/home/me/data"]
 schedule = "manual"
 
-[hosts.rootbox]                   # root
-repos    = ["rootbox"]
-ssh      = { user = "root", host = "client", host_key = "$client_key" }
+[backup.rootbox]                  # root
+vaults   = ["localhost"]
+user     = "root"
+host     = "client"
+host_key = "$client_key"
 sources  = ["/home/me/data"]
 schedule = "manual"
 
-[hosts.sudobox]                   # user + sudo
-repos        = ["sudobox"]
-ssh          = { user = "backup", host = "client", host_key = "$client_key" }
+[backup.sudobox]                  # user + sudo
+vaults       = ["localhost"]
+user         = "backup"
+host         = "client"
+host_key     = "$client_key"
 borg_command = $sudo_borg
 sources      = ["/home/me/data"]
 schedule     = "manual"
@@ -62,7 +67,7 @@ archive_of() { json archives "$1" | grep -o '"name":"[^"]*' | head -1 | cut -d'"
 step "plain user: mount the repo; a create waits for it"
 out=$(json mount laptop)
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
-check "mount returns the client path ($path)" test "$path" = /home/me/borg-cube/laptop
+check "mount returns the client path ($path)" test "$path" = /home/me/borg-cube/localhost
 a=$(archive_of laptop)
 check "files readable at the mount point" \
   sh -c "test \"\$(podman exec -u me bc-client cat $path/$a/home/me/data/sub/hello.txt)\" = hello"
@@ -71,7 +76,7 @@ check "msg mounts lists it" grep -q '"mounted":true' <<<"$(json mounts)"
 check "borg's own repo lock while mounted: $(x bc-server sh -c 'test -e /srv/borg/laptop/lock.exclusive && echo held || echo none')" true
 cid=$(json run laptop | run_ids)
 check "a create waits while the repo is mounted" \
-  wait_for 20 sh -c "podman exec bc-server borg-cube msg log $cid | grep -q 'waiting for repo laptop (busy: mount'"
+  wait_for 20 sh -c "podman exec bc-server borg-cube msg log $cid | grep -q 'waiting for repo laptop@localhost (busy: mount'"
 check "unmount" sh -c 'podman exec bc-server borg-cube msg unmount laptop >/dev/null'
 check "no mounts left" grep -q '"Mounts":\[\]' <<<"$(json mounts)"
 check "mount dir removed" sh -c "! podman exec bc-client test -e $path"
@@ -83,7 +88,7 @@ step "user + sudo: mount one archive, extend, unmount"
 a=$(archive_of sudobox)
 out=$(json mount sudobox "$a")
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
-check "mounted at $path" test "$path" = /home/backup/borg-cube/sudobox
+check "mounted at $path" test "$path" = /home/backup/borg-cube/localhost
 check "the login user reads the root-owned mount (allow_other)" \
   sh -c "test \"\$(podman exec -u backup bc-client cat $path/home/me/data/sub/hello.txt)\" = hello"
 check "file permissions still apply inside it (default_permissions)" \
@@ -102,7 +107,7 @@ clean_both_ends "after sudo unmount"
 step "root: mount_max reached"
 out=$(json mount rootbox --for 4s)
 path=$(grep -o '"client_path":"[^"]*' <<<"$out" | cut -d'"' -f4)
-check "mounted at $path" test "$path" = /root/borg-cube/rootbox
+check "mounted at $path" test "$path" = /root/borg-cube/localhost
 check "unmounted after 4s" wait_for 40 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
 check "idle" wait_idle 60
 check "run says mount_max reached" sh -c "podman exec bc-server borg-cube msg runs --host rootbox --json | grep -q '\"kind\":\"mount\"[^}]*\"status\":\"Succeeded\"[^}]*mount_max reached'"
@@ -112,21 +117,22 @@ clean_both_ends "after timeout"
 step "dropped link"
 out=$(json mount laptop)
 check "mounted" grep -q '"mounted":true' <<<"$out"
-x bc-server pkill -KILL -f 'ctl-laptop-mount-laptop( |$)'
+mrun=$(grep -o '"run":"[^"]*' <<<"$out" | cut -d'"' -f4)
+x bc-server pkill -KILL -f "ctl-$mrun( |\$)"
 check "mount ends" wait_for 60 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
 check "idle" wait_idle 60
 check "run marked Interrupted (link lost)" sh -c "podman exec bc-server borg-cube msg runs --host laptop -n 1 --json | grep -q '\"status\":\"Interrupted\".*connection to the client was lost'"
-check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
+check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/localhost"
 clean_both_ends "after a dropped link"
 
 step "unmounted outside borg-cube"
 out=$(json mount laptop)
 check "mounted" grep -q '"mounted":true' <<<"$out"
-x bc-client umount /home/me/borg-cube/laptop
+x bc-client umount /home/me/borg-cube/localhost
 check "mount ends" wait_for 60 sh -c "podman exec bc-server borg-cube msg mounts --json | grep -q '\"Mounts\":\[\]'"
 check "idle" wait_idle 60
 check "run Succeeded, not failed" sh -c "podman exec bc-server borg-cube msg runs --host laptop -n 1 --json | grep -q '\"kind\":\"mount\"[^}]*\"status\":\"Succeeded\"[^}]*unmounted outside borg-cube'"
-check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
+check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/localhost"
 clean_both_ends "after an outside unmount"
 
 step "daemon shutdown while mounted"
@@ -135,7 +141,7 @@ check "mounted" grep -q '"mounted":true' <<<"$out"
 podman stop -t 60 bc-server >/dev/null
 check "daemon exited 0" test "$(podman inspect bc-server --format '{{.State.ExitCode}}')" = 0
 check "mount run marked Interrupted" sh -c "podman logs bc-server 2>&1 | grep -q 'kind=mount status=Interrupted'"
-check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/laptop"
+check "mount dir removed" sh -c "! podman exec bc-client test -e /home/me/borg-cube/localhost"
 clean_both_ends "after shutdown" server-stopped
 
 finish M7

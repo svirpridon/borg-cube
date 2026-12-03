@@ -85,8 +85,9 @@ build() {
 }
 
 # Start client and offsite; set up keys, the server's secrets for the
-# given repos, and $client_key / $offsite_key for the config.
-machines() { # repo names…
+# given backup hosts (one passphrase each), and $client_key / $offsite_key
+# for the config.
+machines() { # backup names…
   step "client and offsite"
   podman rm -f -t 0 "${names[@]}" >/dev/null 2>&1 || true
   podman network rm "$net" >/dev/null 2>&1 || true
@@ -158,17 +159,18 @@ wait_server() {
   check "daemon answers (msg version)" sh -c 'podman exec bc-server borg-cube msg version >/dev/null'
 }
 
-# borg on the server, by hand, against a repo (for checking results).
-server_borg() { # repo, borg args…
-  local r=$1; shift
-  if [[ $r == *offsite* ]]; then
-    x bc-server sh -c "export BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-$r)
-      export BORG_RSH='ssh -F /dev/null -i /run/secrets/borg-cube-ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.repo.$r -o BatchMode=yes'
-      export BORG_BASE_DIR=/tmp/borg-by-hand BORG_REPO=ssh://borg@offsite/home/borg/repos/laptop
+# borg on the server, by hand, against a repo (for checking results). The
+# suites' vaults: localhost at /srv/borg, offsite at /home/borg/repos.
+server_borg() { # repo id (<host>@<vault>), borg args…
+  local h=${1%@*} v=${1#*@}; shift
+  if [[ $v == offsite ]]; then
+    x bc-server sh -c "export BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-$h)
+      export BORG_RSH='ssh -F /dev/null -i /run/secrets/borg-cube-ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/borg-cube/known_hosts -o HostKeyAlias=borg-cube.vault.offsite -o BatchMode=yes'
+      export BORG_BASE_DIR=/tmp/borg-by-hand BORG_REPO=ssh://borg@offsite/home/borg/repos/$h
       borg $*"
   else
-    x bc-server sh -c "export BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-$r)
-      export BORG_BASE_DIR=/tmp/borg-by-hand BORG_REPO=/srv/borg/$r
+    x bc-server sh -c "export BORG_PASSPHRASE=\$(cat /run/secrets/borg-cube-passphrase-$h)
+      export BORG_BASE_DIR=/tmp/borg-by-hand BORG_REPO=/srv/borg/$h
       borg $*"
   fi
 }

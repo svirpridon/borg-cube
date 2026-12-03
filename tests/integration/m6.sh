@@ -18,11 +18,14 @@ write_config() {
 [web]
 origin = "$origin"
 
-[repos.laptop]
+[vault.localhost]
+path = "/srv/borg"
 
-[hosts.laptop]
-repos    = ["laptop"]
-ssh      = { user = "me", host = "client", host_key = "$client_key" }
+[backup.laptop]
+vaults   = ["localhost"]
+user     = "me"
+host     = "client"
+host_key = "$client_key"
 sources  = ["/home/me/data"]
 schedule = "manual"
 EOT
@@ -66,14 +69,14 @@ sleep 1
 loc=$(x bc-server curl -s -o /dev/null -w '%{redirect_url}' -X POST -H "origin: $origin" -H "cookie: $cookie" \
   -d 'action=run&host=laptop&back=/' $origin/action)
 check "'Back up now' starts a run through the daemon ($loc)" grep -q 'msg=run%3A+started' <<<"$loc"
-check "msg runs shows it" grep -q '"host":"laptop","repo":"laptop","kind":"create"' <<<"$(json runs)"
+check "msg runs shows it" grep -q '"host":"laptop","repo":"laptop@localhost","kind":"create"' <<<"$(json runs)"
 check "a forged cookie can't act" \
   test "$(web -X POST -H "origin: $origin" -H 'cookie: bc_session=forged' -d 'action=run&host=laptop' $origin/action)" = 401
 check "a second login works (counter grows)" sh -c "podman exec bc-server webauthn.py /tmp/pk.json login $origin $origin | grep -q bc_session="
 wait_idle 60 || true
 check "server-sent events carried the run" x bc-server grep -q 'RunFinished' /tmp/events.txt
 rid=$(json runs | grep -o '"id":"[^"]*","host":"laptop","repo":"[^"]*","kind":"create"' | head -1 | cut -d'"' -f4)
-for p in /runs "/runs/$rid" /repos/laptop /passkeys/new; do
+for p in /runs "/runs/$rid" /repos/laptop@localhost /passkeys/new; do
   check "$p renders" test "$(web -H "cookie: $cookie" $origin$p)" = 200
 done
 check "the run page shows its log" sh -c "podman exec bc-server curl -s -H 'cookie: $cookie' $origin/runs/$rid | grep -q 'connecting to me@client'"

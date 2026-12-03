@@ -22,10 +22,10 @@
     {{ m.btn("run", "Back up now", back, host=h.name) }}
   </div>
   <table>
-    <tr><th>Repo</th><th>Last success</th><th>State</th><th></th></tr>
+    <tr><th>Vault</th><th>Last success</th><th>State</th><th></th></tr>
     {% for t in h.targets %}
     <tr>
-      <td><a href="/repos/{{ t.repo }}">{{ t.repo }}</a></td>
+      <td><a href="/repos/{{ t.repo }}">{{ t.vault }}</a></td>
       <td>{% if t.last_success %}{{ t.last_success|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
       <td>
         {% if t.running %}<a href="/runs/{{ t.running }}"><span class="st run">running</span></a>
@@ -47,7 +47,7 @@
   {% for mt in s.mounts %}
   <tr>
     <td>{{ mt.host }}</td>
-    <td>{{ mt.repo }}{% if mt.archive %}::{{ mt.archive }}{% endif %}</td>
+    <td>{{ mt.repo|vault }}{% if mt.archive %}::{{ mt.archive }}{% endif %}</td>
     <td>{% if mt.mounted %}<code>{{ mt.client_path }}</code>{% else %}<span class="st run">mounting…</span>{% endif %}</td>
     <td>{{ mt.expires_at|until }}</td>
     <td class="actions">
@@ -78,7 +78,7 @@
   <tr><th>Repo</th><th>Where</th><th>Archives</th><th>Check</th><th>Busy</th></tr>
   {% for r in s.repos %}
   <tr>
-    <td><a href="/repos/{{ r.name }}">{{ r.name }}</a>{% if r.frozen %} <span class="st bad">frozen</span>{% endif %}</td>
+    <td><a href="/repos/{{ r.name }}">{{ r.host }} → {{ r.vault }}</a>{% if r.frozen %} <span class="st bad">frozen</span>{% endif %}</td>
     <td>{{ r.location }}</td>
     <td>{{ r.archives }}</td>
     <td>{% if r.last_check %}{% if r.last_check_ok %}<span class="st ok">ok</span>{% else %}<span class="st bad">failed</span>{% endif %} {{ r.last_check|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>

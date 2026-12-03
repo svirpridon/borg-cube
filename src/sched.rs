@@ -3,6 +3,7 @@
 //! Wake-on-LAN first) and backed up as soon as it answers. Repo checks are
 //! due the same way on their own `check_schedule`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Host, WakeOnLan};
 use crate::daemon::{Daemon, now};
+use crate::db::TargetState;
 use crate::ipc::RunKind;
 use crate::maint::Op;
 use crate::ssh::{self, Target};
@@ -83,6 +85,26 @@ pub async fn run(d: Arc<Daemon>) {
     }
 }
 
+/// The vaults whose repo of `host` is due (what `start_session` takes);
+/// `at` gets the next fire time of each that isn't.
+fn due_vaults(
+    host: &Host,
+    targets: &HashMap<(String, String), TargetState>,
+    now: u64,
+    at: &mut impl FnMut(Option<u64>),
+) -> Vec<String> {
+    let mut due = Vec::new();
+    for (v, r) in host.vaults.iter().zip(&host.repos) {
+        let last = (targets.get(&(host.name.clone(), r.clone()))).and_then(|t| t.last_success);
+        if target_due(host.schedule_for(r), now, last) {
+            due.push(v.clone());
+        } else {
+            at(next_fire(host.schedule_for(r), now));
+        }
+    }
+    due
+}
+
 /// Start what's due; returns when something next will be.
 fn tick(d: &Arc<Daemon>) -> u64 {
     let cfg = d.config();
@@ -95,15 +117,7 @@ fn tick(d: &Arc<Daemon>) -> u64 {
     };
     let targets = d.db.target_states().unwrap_or_default();
     for host in cfg.hosts.values() {
-        let mut due = Vec::new();
-        for r in &host.repos {
-            let last = (targets.get(&(host.name.clone(), r.clone()))).and_then(|t| t.last_success);
-            if target_due(host.schedule_for(r), now, last) {
-                due.push(r.clone());
-            } else {
-                at(next_fire(host.schedule_for(r), now));
-            }
-        }
+        let due = due_vaults(host, &targets, now, &mut at);
         if due.is_empty() {
             d.host_not_due(&host.name);
             continue;
@@ -216,11 +230,13 @@ mod tests {
             r#"
 [web]
 origin = "https://b.example.com"
-[repos.r]
+[vault.localhost]
+path = "/srv/borg"
 check_schedule = "manual"
-[hosts.h]
-repos    = ["r"]
-ssh      = { user = "me", host = "h", host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey" }
+[backup.h]
+vaults   = ["localhost"]
+user     = "me"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
 sources  = ["/home"]
 schedule = "0 3 * * *"
 "#,
@@ -229,7 +245,8 @@ schedule = "0 3 * * *"
         let d = Daemon::new(cfg, crate::db::Db::memory());
         let t = now();
         // Backed up just now: not due, so the next 03:00 is the next event.
-        d.db.record_attempt("h", "r", t, true, None).unwrap();
+        d.db.record_attempt("h", "h@localhost", t, true, None)
+            .unwrap();
         let next = tick(&d);
         assert_eq!(
             Some(next),
@@ -237,6 +254,42 @@ schedule = "0 3 * * *"
                 .filter(|f| *f < t + MAX_SLEEP)
                 .or(Some(t + MAX_SLEEP))
         );
+    }
+
+    #[test]
+    fn due_targets_are_named_by_vault() {
+        let cfg = crate::config::parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[vault.localhost]
+path = "/srv/borg"
+[vault.off]
+user = "u"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+[backup.h]
+vaults    = ["localhost", "off"]
+user      = "me"
+host_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources   = ["/home"]
+schedules = { off = "manual" }
+"#,
+        )
+        .unwrap();
+        let h = &cfg.hosts["h"];
+        let mut next = Vec::new();
+        let due = due_vaults(h, &HashMap::new(), T, &mut |t| next.push(t));
+        assert_eq!(due, ["localhost"], "never backed up; off is manual");
+        assert_eq!(next, [None], "manual never fires");
+        let mut targets = HashMap::new();
+        targets.insert(
+            ("h".to_string(), "h@localhost".to_string()),
+            TargetState {
+                last_success: Some(T),
+                ..Default::default()
+            },
+        );
+        assert!(due_vaults(h, &targets, T, &mut |_| {}).is_empty());
     }
 
     // Tests run with TZ unset or whatever the machine has; use UTC

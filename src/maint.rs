@@ -17,7 +17,6 @@ use crate::daemon::{Daemon, NO_RUN, now};
 use crate::index;
 use crate::ipc::{RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, STOP_GRACE, Stop};
-use crate::paths;
 use crate::secrets;
 use crate::shell::join;
 
@@ -31,11 +30,8 @@ pub enum Op {
     /// something (ext4's `lost+found`, other repos), so an unmounted disk
     /// doesn't get a fresh empty repo.
     AutoInit,
-    /// Prune these hosts' archives (all hosts that use the repo when run
-    /// from the CLI), then compact.
-    Prune {
-        hosts: Vec<String>,
-    },
+    /// Prune the host's archives, then compact.
+    Prune,
     Compact,
     Check,
     Reindex,
@@ -47,7 +43,7 @@ impl Op {
     pub fn kind(&self) -> RunKind {
         match self {
             Op::Init | Op::AutoInit => RunKind::Init,
-            Op::Prune { .. } => RunKind::Prune,
+            Op::Prune => RunKind::Prune,
             Op::Compact => RunKind::Compact,
             Op::Check => RunKind::Check,
             Op::Reindex => RunKind::Reindex,
@@ -93,7 +89,7 @@ pub async fn server_borg(
     run: &str,
     stop: &mut Stop,
 ) -> Result<BorgRun, JobError> {
-    let env = borg::server_env(repo, &secrets::passphrase(&repo.name)?);
+    let env = borg::server_env(repo, &secrets::passphrase(&repo.host)?);
     // The command line holds no secret (the passphrase is in the env).
     d.log(
         run,
@@ -202,7 +198,7 @@ async fn op_steps(
     let _guard = d.lock_repo(&repo.name, &what, run, stop).await?;
     match op {
         Op::Init | Op::AutoInit => init(d, repo, op == Op::AutoInit, run, stop).await?,
-        Op::Prune { hosts } => return prune(d, repo, &hosts, run, stop).await,
+        Op::Prune => return prune(d, repo, run, stop).await,
         Op::Compact => compact(d, repo, run, stop).await?,
         Op::Check => check(d, repo, run, stop).await?,
         Op::Reindex => reindex(d, repo, run, stop).await?,
@@ -242,8 +238,11 @@ async fn init(
     {
         return Err(listed.error("looking for the repo").into());
     }
-    if auto && let RepoLocation::Local { .. } = &repo.location {
-        refuse_empty_volume(&paths::repos_dir(), &repo.name)?;
+    if auto
+        && let RepoLocation::Local { path } = &repo.location
+        && let Some(root) = path.parent()
+    {
+        refuse_empty_volume(root, &repo.host, &repo.vault)?;
     }
     d.log(run, format!("creating repo at {url}"));
     server_borg(d, repo, borg::init_args(), run, stop)
@@ -261,13 +260,14 @@ async fn init(
 
 /// An empty repos volume is most likely a disk that didn't mount (a
 /// mounted ext4 has `lost+found`): don't create a fresh repo in it.
-fn refuse_empty_volume(dir: &std::path::Path, repo: &str) -> Result<(), String> {
+fn refuse_empty_volume(dir: &std::path::Path, host: &str, vault: &str) -> Result<(), String> {
     let empty = std::fs::read_dir(dir).map_or(true, |mut e| e.next().is_none());
     if empty {
         return Err(format!(
-            "not creating repo {repo}: {} is empty or missing, so its disk may not be mounted. \
-             If it really is a new, empty volume, run `borg-cube msg init {repo}`",
-            dir.display()
+            "not creating repo {}: {} is empty or missing, so its disk may not be mounted. \
+             If it really is a new, empty volume, run `borg-cube msg init {host} {vault}`",
+            crate::config::repo_id(host, vault),
+            dir.display(),
         ));
     }
     Ok(())
@@ -328,26 +328,24 @@ pub async fn reconcile(
 async fn prune(
     d: &Arc<Daemon>,
     repo: &Repo,
-    hosts: &[String],
     run: &str,
     stop: &mut Stop,
 ) -> Result<RunStatus, JobError> {
     before_deleting(d, repo, "prune", run, stop).await?;
     let mut status = RunStatus::Succeeded;
-    for host in hosts {
-        d.log(
-            run,
-            format!(
-                "prune {host}'s archives: keep {}",
-                retention_text(&repo.retention)
-            ),
-        );
-        let r = server_borg(d, repo, borg::prune_args(host, &repo.retention), run, stop).await?;
-        if r.code == Some(1) {
-            status = RunStatus::SucceededWithWarnings;
-        } else {
-            r.require(&format!("prune of {host}'s archives"))?;
-        }
+    let host = &repo.host;
+    d.log(
+        run,
+        format!(
+            "prune {host}'s archives: keep {}",
+            retention_text(&repo.retention)
+        ),
+    );
+    let r = server_borg(d, repo, borg::prune_args(host, &repo.retention), run, stop).await?;
+    if r.code == Some(1) {
+        status = RunStatus::SucceededWithWarnings;
+    } else {
+        r.require(&format!("prune of {host}'s archives"))?;
     }
     server_borg(d, repo, borg::compact_args(), run, stop)
         .await?
@@ -464,14 +462,14 @@ mod tests {
     fn an_empty_volume_is_not_trusted() {
         let dir = std::env::temp_dir().join(format!("bc-vol-{}", std::process::id()));
         assert!(
-            refuse_empty_volume(&dir, "r")
+            refuse_empty_volume(&dir, "h", "localhost")
                 .unwrap_err()
                 .contains("may not be mounted")
         );
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(refuse_empty_volume(&dir, "r").is_err());
+        assert!(refuse_empty_volume(&dir, "h", "localhost").is_err());
         std::fs::create_dir(dir.join("lost+found")).unwrap();
-        assert!(refuse_empty_volume(&dir, "r").is_ok());
+        assert!(refuse_empty_volume(&dir, "h", "localhost").is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

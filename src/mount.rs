@@ -335,8 +335,7 @@ impl Job {
                 ..Finished::ok()
             },
         };
-        let name = format!("{}-mount-{}", self.host.name, self.repo.name);
-        let master = match client::connect(d, &self.host, &name, run, &mut stop).await {
+        let master = match client::connect(d, &self.host, run, &mut stop).await {
             Ok(m) => m,
             Err(e) => return e.into(),
         };
@@ -417,7 +416,7 @@ impl Job {
             return Err("cannot tell the client's home directory".into());
         }
         let place = Place {
-            dir: format!("{base}/{}", self.repo.name),
+            dir: format!("{base}/{}", self.repo.vault),
             base,
             fusermount: p.fusermount.clone(),
         };
@@ -586,10 +585,7 @@ impl Job {
         let d = &self.d;
         let run = self.run.as_str();
         d.log(run, "link lost: reconnecting to clean up on the client");
-        let ctl = paths::runtime_dir().join(format!(
-            "ctl-{}-mount-{}-recover",
-            self.host.name, self.repo.name
-        ));
+        let ctl = paths::runtime_dir().join(format!("ctl-{run}-recover"));
         let open = Master::open(Target::host(&self.host), ctl);
         let m = match job::within(Duration::from_secs(30), open).await {
             Ok(m) => m,

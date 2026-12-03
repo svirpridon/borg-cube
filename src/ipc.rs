@@ -18,6 +18,7 @@ pub enum Request {
     Runs {
         #[arg(long)]
         host: Option<String>,
+        /// A repo id, `<host>@<vault>`.
         #[arg(long)]
         repo: Option<String>,
         /// How many (default 20).
@@ -33,20 +34,24 @@ pub enum Request {
         #[arg(required = true)]
         runs: Vec<String>,
     },
-    /// Start a backup session now, for all of the host's repos or one.
-    Run { host: String, repo: Option<String> },
+    /// Start a backup session now, for all of the host's vaults or one.
+    Run { host: String, vault: Option<String> },
     /// Cancel a running job (a backup cancels the rest of its session), with full teardown.
     Cancel { run: String },
     /// A repo's archives, from the index.
-    Archives { repo: String },
+    Archives {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
     /// Mounts on clients, and their time left.
     Mounts,
     /// Mount a repo (or one archive) on the client; prints the client path.
     Mount {
         host: String,
-        /// The repo (default: the host's first).
+        /// The vault (default: the host's first).
         #[arg(long)]
-        repo: Option<String>,
+        vault: Option<String>,
         /// Archive name, id, or unique id prefix (default: all of them).
         archive: Option<String>,
         /// How long before it unmounts (default: the host's mount_max).
@@ -57,27 +62,27 @@ pub enum Request {
     /// End a mount.
     Unmount {
         host: String,
-        /// The repo (default: the host's first).
+        /// The vault (default: the host's first).
         #[arg(long)]
-        repo: Option<String>,
+        vault: Option<String>,
     },
     /// Add time to a mount (default: the host's mount_max from now).
     Extend {
         host: String,
-        /// The repo (default: the host's first).
+        /// The vault (default: the host's first).
         #[arg(long)]
-        repo: Option<String>,
+        vault: Option<String>,
         #[serde(rename = "for")]
         #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
     /// Restore an archive (or some paths of it) onto the client, into a new
-    /// directory (default `<home>/borg-cube-restore/<repo>-<time>`).
+    /// directory (default `<home>/borg-cube-restore/<vault>-<time>`).
     Restore {
         host: String,
-        /// The repo (default: the host's first).
+        /// The vault (default: the host's first).
         #[arg(long)]
-        repo: Option<String>,
+        vault: Option<String>,
         /// Archive name, id, or unique id prefix.
         archive: String,
         /// Paths inside the archive (default: everything).
@@ -87,21 +92,50 @@ pub enum Request {
         to: Option<String>,
     },
     /// Create a repo, or adopt one that's already there (server side; local,
-    /// or over SSH for a remote one). The daemon does this for every repo
-    /// when it starts, but creates a local one only if /srv/borg isn't empty.
-    Init { repo: String },
-    /// Prune every host's archives in the repo by its retention, then compact.
-    Prune { repo: String },
+    /// or over SSH for a remote vault). The daemon does this for every repo
+    /// when it starts, but creates a local one only if the localhost vault's
+    /// directory isn't empty.
+    Init {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
+    /// Prune the host's archives in a repo by the vault's retention, then compact.
+    Prune {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
     /// Free the space of deleted archives.
-    Compact { repo: String },
-    /// Verify the repo (`borg check`).
-    Check { repo: String },
-    /// Rebuild the archive index from the repo (all repos if none given).
-    Reindex { repo: Option<String> },
+    Compact {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
+    /// Verify a repo (`borg check`).
+    Check {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
+    /// Rebuild the archive index from the repos (all of them, all of a
+    /// host's, or one).
+    Reindex {
+        host: Option<String>,
+        vault: Option<String>,
+    },
     /// Clear a tamper freeze, after a human has looked; the index then follows the repo.
-    Unfreeze { repo: String },
+    Unfreeze {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
     /// `borg break-lock`; refused while borg-cube itself is using the repo.
-    BreakLock { repo: String },
+    BreakLock {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
     /// Reprint the passkey setup URL (setup mode only).
     SetupUrl,
     /// Forget every web passkey and log everyone out, then print a new
@@ -178,7 +212,9 @@ pub struct HostStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetStatus {
+    /// `<host>@<vault>`.
     pub repo: String,
+    pub vault: String,
     /// Unix seconds.
     pub last_success: Option<u64>,
     pub running: Option<String>,
@@ -192,8 +228,11 @@ pub struct TargetStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoStatus {
+    /// `<host>@<vault>`.
     pub name: String,
-    /// "local" or "remote <user>@<host>".
+    pub host: String,
+    pub vault: String,
+    /// The local path, or `<user>@<host>:<path>` on a remote vault.
     pub location: String,
     pub archives: u64,
     pub frozen: Option<Frozen>,
@@ -328,11 +367,11 @@ mod tests {
     fn wire_format() {
         let r = Request::Run {
             host: "laptop".into(),
-            repo: None,
+            vault: None,
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"Run":{"host":"laptop","repo":null}}"#
+            r#"{"Run":{"host":"laptop","vault":null}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::Status).unwrap(),
@@ -340,13 +379,13 @@ mod tests {
         );
         let m = Request::Mount {
             host: "laptop".into(),
-            repo: Some("laptop".into()),
+            vault: Some("localhost".into()),
             archive: None,
             duration: Some("2h".into()),
         };
         assert_eq!(
             serde_json::to_string(&m).unwrap(),
-            r#"{"Mount":{"host":"laptop","repo":"laptop","archive":null,"for":"2h"}}"#
+            r#"{"Mount":{"host":"laptop","vault":"localhost","archive":null,"for":"2h"}}"#
         );
         let ok: Reply = Ok(Response::Handled);
         assert_eq!(serde_json::to_string(&ok).unwrap(), r#"{"Ok":"Handled"}"#);

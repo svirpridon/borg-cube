@@ -72,7 +72,7 @@ pub async fn open_tunnel(
     let Some(dir) = p.dir.clone() else {
         return Err(JobError::Failed(format!(
             "preflight on {} failed: {}",
-            host.ssh.host,
+            host.host,
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     };
@@ -158,7 +158,7 @@ pub async fn launch(
 ) -> Result<JobProc, JobError> {
     let script = bootstrap::job_script(&bootstrap::Job {
         dir: &t.dir,
-        passphrase: &secrets::passphrase(&repo.name)?,
+        passphrase: &secrets::passphrase(&repo.host)?,
         repo_url: &t.url,
         pre,
         argv,
@@ -324,12 +324,12 @@ pub async fn teardown(d: &Arc<Daemon>, m: &Master, run: &str, undo: Undo) {
 }
 
 /// Open a connection of the job's own to the host (a mount or restore; a
-/// backup session shares one master between its creates). `name` makes
-/// the control socket unique.
+/// backup session shares one master between its creates). The control
+/// socket is named after the run (the session's first), which keeps it
+/// unique and short whatever the host's name.
 pub async fn connect(
     d: &Arc<Daemon>,
     host: &Host,
-    name: &str,
     run: &str,
     stop: &mut Stop,
 ) -> Result<Master, JobError> {
@@ -338,7 +338,7 @@ pub async fn connect(
         run,
         format!("connecting to {}@{}:{}", t.user, t.host, t.port),
     );
-    let ctl = paths::runtime_dir().join(format!("ctl-{name}"));
+    let ctl = paths::runtime_dir().join(format!("ctl-{run}"));
     stop.run(Master::open(t, ctl)).await
 }
 

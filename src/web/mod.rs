@@ -525,36 +525,38 @@ pub(crate) fn percent(s: &str) -> String {
 
 /// A UI button: the same `Request` the CLI would send.
 async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Response {
+    // Forms name a repo by its id, `<host>@<vault>`; `host` may be left out.
+    let (repo_host, vault) = match f.repo.trim().rsplit_once('@') {
+        Some((h, v)) => (h.to_string(), Some(v.to_string())),
+        None => (String::new(), opt(&f.repo)),
+    };
+    let host = if f.host.trim().is_empty() {
+        repo_host
+    } else {
+        f.host.trim().to_string()
+    };
     let req = match f.action.as_str() {
-        "run" => Request::Run {
-            host: f.host.clone(),
-            repo: opt(&f.repo),
-        },
+        "run" => Request::Run { host, vault },
         "cancel" => Request::Cancel { run: f.run.clone() },
         "delete-run" => Request::DeleteRuns {
             runs: vec![f.run.clone()],
         },
         "mount" => Request::Mount {
-            host: f.host.clone(),
-            repo: Some(f.repo.clone()),
+            host,
+            vault,
             archive: opt(&f.archive),
             duration: opt(&f.duration),
         },
-        "unmount" => Request::Unmount {
-            host: f.host.clone(),
-            repo: Some(f.repo.clone()),
-        },
+        "unmount" => Request::Unmount { host, vault },
         "extend" => Request::Extend {
-            host: f.host.clone(),
-            repo: Some(f.repo.clone()),
+            host,
+            vault,
             duration: opt(&f.duration),
         },
-        "unfreeze" => Request::Unfreeze {
-            repo: f.repo.clone(),
-        },
+        "unfreeze" => Request::Unfreeze { host, vault },
         "restore" => Request::Restore {
-            host: f.host.clone(),
-            repo: Some(f.repo.clone()),
+            host,
+            vault,
             archive: f.archive.clone(),
             paths: Vec::new(),
             to: None,

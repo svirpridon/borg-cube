@@ -22,15 +22,16 @@ fn read(name: &str) -> Result<String, String> {
     Ok(s)
 }
 
-pub fn passphrase(repo: &str) -> Result<String, String> {
-    read(&paths::passphrase_secret(repo))
+/// The passphrase of a backup host's repos (one for all its vaults).
+pub fn passphrase(host: &str) -> Result<String, String> {
+    read(&paths::passphrase_secret(host))
 }
 
 /// Secrets the config needs that aren't there (or, for the SSH key, that
 /// ssh won't use), each with what to do about it.
 pub fn missing(cfg: &Config) -> Vec<String> {
     let mut names = vec![paths::SSH_KEY_SECRET.to_string()];
-    names.extend(cfg.repos.keys().map(|r| paths::passphrase_secret(r)));
+    names.extend(cfg.hosts.keys().map(|h| paths::passphrase_secret(h)));
     let mut problems: Vec<String> = names
         .into_iter()
         .filter(|n| !secret_path(n).is_file())

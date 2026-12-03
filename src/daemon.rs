@@ -208,9 +208,13 @@ impl Daemon {
                 let rs = self.db.repo_state(&r.name).unwrap_or_default();
                 RepoStatus {
                     name: r.name.clone(),
+                    host: r.host.clone(),
+                    vault: r.vault.clone(),
                     location: match &r.location {
-                        RepoLocation::Local { .. } => "local".into(),
-                        RepoLocation::Remote(x) => format!("remote {}@{}", x.user, x.host),
+                        RepoLocation::Local { path } => path.display().to_string(),
+                        RepoLocation::Remote(x) => {
+                            format!("{}@{}:{}", x.user, x.host, x.path)
+                        }
                     },
                     archives: self.db.archive_count(&r.name).unwrap_or(0),
                     frozen: rs.frozen,
@@ -552,8 +556,8 @@ impl Daemon {
                 Ok(Response::Log { lines })
             }
             Request::DeleteRuns { runs } => self.delete_runs(&runs).map(|_| Response::Handled),
-            Request::Run { host, repo } => self
-                .start_session(&host, repo.map(|r| vec![r]))
+            Request::Run { host, vault } => self
+                .start_session(&host, vault.map(|v| vec![v]))
                 .map(|runs| Response::Started { runs }),
             Request::Cancel { run } => {
                 let st = self.state.lock().expect("lock");
@@ -569,23 +573,34 @@ impl Daemon {
                 }
             }
             Request::EventStream => Err("EventStream is handled by the connection".into()),
-            Request::Archives { repo } => {
-                if !self.config().repos.contains_key(&repo) {
-                    return Err(format!("no repo {repo:?} in the config"));
-                }
-                self.db.archives(&repo).map(Response::Archives)
+            Request::Archives { host, vault } => {
+                let (_, r) = self.target(&host, vault.as_deref())?;
+                self.db.archives(&r.name).map(Response::Archives)
             }
-            Request::Init { repo } => self.repo_op(&repo, Op::Init),
-            Request::Prune { repo } => {
-                let hosts = self.config().hosts_using(&repo);
-                self.repo_op(&repo, Op::Prune { hosts })
-            }
-            Request::Compact { repo } => self.repo_op(&repo, Op::Compact),
-            Request::Check { repo } => self.repo_op(&repo, Op::Check),
-            Request::Reindex { repo } => {
-                let repos: Vec<String> = match repo {
-                    Some(r) => vec![r],
-                    None => self.config().repos.keys().cloned().collect(),
+            Request::Init { host, vault } => self.target_op(&host, vault, Op::Init),
+            Request::Prune { host, vault } => self.target_op(&host, vault, Op::Prune),
+            Request::Compact { host, vault } => self.target_op(&host, vault, Op::Compact),
+            Request::Check { host, vault } => self.target_op(&host, vault, Op::Check),
+            Request::Reindex { host, vault } => {
+                let cfg = self.config();
+                let repos: Vec<String> = match (host, vault) {
+                    (Some(h), Some(v)) => vec![self.target(&h, Some(&v))?.1.name],
+                    (Some(h), None) => (cfg
+                        .hosts
+                        .get(&h)
+                        .ok_or_else(|| format!("no [backup.{h}] in the config"))?)
+                    .repos
+                    .clone(),
+                    (None, Some(v)) => {
+                        if !cfg.vaults.contains_key(&v) {
+                            return Err(format!("no [vault.{v}] in the config"));
+                        }
+                        (cfg.repos.values())
+                            .filter(|r| r.vault == v)
+                            .map(|r| r.name.clone())
+                            .collect()
+                    }
+                    (None, None) => cfg.repos.keys().cloned().collect(),
                 };
                 let mut runs = Vec::new();
                 for r in repos {
@@ -593,54 +608,57 @@ impl Daemon {
                 }
                 Ok(Response::Started { runs })
             }
-            Request::Unfreeze { repo } => {
-                if self.db.repo_state(&repo)?.frozen.is_none() {
-                    return Err(format!("repo {repo} is not frozen"));
+            Request::Unfreeze { host, vault } => {
+                let (_, r) = self.target(&host, vault.as_deref())?;
+                if self.db.repo_state(&r.name)?.frozen.is_none() {
+                    return Err(format!("repo {} is not frozen", r.name));
                 }
-                self.repo_op(&repo, Op::Unfreeze)
+                self.repo_op(&r.name, Op::Unfreeze)
             }
-            Request::BreakLock { repo } => {
-                if let Some(h) = self.locks.holder(&repo) {
+            Request::BreakLock { host, vault } => {
+                let (_, r) = self.target(&host, vault.as_deref())?;
+                if let Some(h) = self.locks.holder(&r.name) {
                     return Err(format!(
-                        "borg-cube itself is using repo {repo} ({h}); not breaking its lock"
+                        "borg-cube itself is using repo {} ({h}); not breaking its lock",
+                        r.name
                     ));
                 }
-                self.repo_op(&repo, Op::BreakLock)
+                self.repo_op(&r.name, Op::BreakLock)
             }
             Request::Mounts => Ok(Response::Mounts(self.mounts.list())),
             Request::Mount {
                 host,
-                repo,
+                vault,
                 archive,
                 duration,
             } => {
-                let (h, r) = self.target(&host, repo.as_deref())?;
+                let (h, r) = self.target(&host, vault.as_deref())?;
                 mount::start(self, h, r, archive, duration.as_deref())
                     .await
                     .map(Response::Mounted)
             }
-            Request::Unmount { host, repo } => {
-                let (h, r) = self.target(&host, repo.as_deref())?;
+            Request::Unmount { host, vault } => {
+                let (h, r) = self.target(&host, vault.as_deref())?;
                 mount::unmount(self, &h.name, &r.name)
                     .await
                     .map(|_| Response::Handled)
             }
             Request::Extend {
                 host,
-                repo,
+                vault,
                 duration,
             } => {
-                let (h, r) = self.target(&host, repo.as_deref())?;
+                let (h, r) = self.target(&host, vault.as_deref())?;
                 mount::extend(self, &h.name, &r.name, duration.as_deref()).map(Response::Mounted)
             }
             Request::Restore {
                 host,
-                repo,
+                vault,
                 archive,
                 paths,
                 to,
             } => {
-                let (h, r) = self.target(&host, repo.as_deref())?;
+                let (h, r) = self.target(&host, vault.as_deref())?;
                 crate::restore::start(self, h, r, &archive, paths, to)
                     .map(|run| Response::Started { runs: vec![run] })
             }
@@ -682,24 +700,30 @@ impl Daemon {
         Ok(id)
     }
 
-    /// A host command's host and repo: the repo given (it must be one of
-    /// the host's), or the host's first (its main one; usually local).
-    pub fn target(&self, host: &str, repo: Option<&str>) -> Result<(Host, Repo), String> {
+    /// A host command's host and repo: the repo in the vault given (it
+    /// must be one of the host's), or in the host's first (its main one;
+    /// usually local).
+    pub fn target(&self, host: &str, vault: Option<&str>) -> Result<(Host, Repo), String> {
         let cfg = self.config();
-        let h = (cfg.hosts.get(host)).ok_or_else(|| format!("no host {host:?} in the config"))?;
-        let repo = match repo {
-            Some(r) if h.repos.iter().any(|x| x == r) => r,
-            Some(r) => return Err(format!("host {host} has no repo {r:?}")),
+        let h = (cfg.hosts.get(host)).ok_or_else(|| format!("no [backup.{host}] in the config"))?;
+        let vault = match vault {
+            Some(v) if h.vaults.iter().any(|x| x == v) => v,
+            Some(v) => return Err(format!("{host} doesn't back up to vault {v:?}")),
             None => h
-                .repos
+                .vaults
                 .first()
                 .ok_or_else(|| format!("{host} has no repos"))?,
         };
         let r = cfg
             .repos
-            .get(repo)
-            .expect("validated: a host's repos exist");
+            .get(&config::repo_id(host, vault))
+            .expect("built for each of a host's vaults");
         Ok((h.clone(), r.clone()))
+    }
+
+    fn target_op(self: &Arc<Self>, host: &str, vault: Option<String>, op: Op) -> Reply {
+        let (_, r) = self.target(host, vault.as_deref())?;
+        self.repo_op(&r.name, op)
     }
 
     fn repo_op(self: &Arc<Self>, repo: &str, op: Op) -> Reply {
@@ -713,17 +737,14 @@ impl Daemon {
         let Some(r) = cfg.repos.get(repo).cloned() else {
             return Err(format!("no repo {repo:?} in the config"));
         };
-        let host = match &op {
-            Op::Prune { hosts } if hosts.len() == 1 => hosts[0].clone(),
-            _ => String::new(),
-        };
+        let host = r.host.clone();
         self.spawn_run(&host, repo, op.kind(), async move |d, run, mut stop| {
             maint::execute(&d, &r, op, &run, &mut stop).await
         })
     }
 
-    /// Start a backup session for `host`: all its repos, or the given ones,
-    /// in the host's order.
+    /// Start a backup session for `host`: all its repos, or those in the
+    /// given vaults, in the host's order.
     pub fn start_session(
         self: &Arc<Self>,
         host: &str,
@@ -737,13 +758,12 @@ impl Daemon {
             .clone();
         let repos: Vec<String> = match only {
             Some(want) => {
-                if let Some(r) = want.iter().find(|r| !h.repos.contains(r)) {
-                    return Err(format!("host {host} has no repo {r:?}"));
+                if let Some(v) = want.iter().find(|v| !h.vaults.contains(v)) {
+                    return Err(format!("{host} doesn't back up to vault {v:?}"));
                 }
-                h.repos
-                    .iter()
-                    .filter(|r| want.contains(r))
-                    .cloned()
+                (h.vaults.iter())
+                    .filter(|v| want.contains(v))
+                    .map(|v| config::repo_id(host, v))
                     .collect()
             }
             None => h.repos.clone(),
@@ -778,12 +798,7 @@ impl Daemon {
             // Maintenance after the client is released (PLAN.md "Several
             // repos per host"): prune + compact each repo that got a backup.
             for repo in succeeded {
-                if let Err(e) = d.start_repo_op(
-                    &repo,
-                    Op::Prune {
-                        hosts: vec![host_name.clone()],
-                    },
-                ) {
+                if let Err(e) = d.start_repo_op(&repo, Op::Prune) {
                     warn!(repo, "prune not started: {e}");
                 }
             }
@@ -853,6 +868,7 @@ fn target_status(
     let schedule = h.schedule_for(repo);
     TargetStatus {
         repo: repo.into(),
+        vault: repo.rsplit_once('@').map_or(repo, |(_, v)| v).into(),
         due: sched::target_due(schedule, now, ts.last_success),
         next_due: sched::next_fire(schedule, now),
         last_success: ts.last_success,

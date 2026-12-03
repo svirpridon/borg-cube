@@ -28,7 +28,7 @@ See [PLAN.md](PLAN.md) for the design, the decisions and their reasons.
  server (container)                         client
  borg-cube ── ssh (server's key) ─────────▶ sshd
    │  job socket ◀── reverse-forwarded ─── /tmp/borg-cube.X/s.sock ◀─ relay ◀─ borg create
-   └─ borg serve --restrict-to-repository /srv/borg/laptop --append-only
+   └─ borg serve --restrict-to-repository /srv/borg/laptop.lan --append-only
       (or: ssh rsync.net borg14 serve …, for an offsite repo)
 ```
 
@@ -37,7 +37,7 @@ client's borg, creates a private temp dir, forwards a socket into it and
 feeds a bootstrap script to `sh -s` on stdin: the passphrase reaches borg
 only through its environment. Afterwards it tears everything down on both
 machines, checks the repo for vanished archives, then prunes and compacts
-by the repo's retention.
+by the vault's retention.
 
 ## Install
 
@@ -49,33 +49,34 @@ for `main`), for amd64 and arm64. It contains borg 1.4.
    ssh-keygen -t ed25519 -N '' -C borg-cube -f ./id_ed25519
    podman secret create borg-cube-ssh-key ./id_ed25519 && shred -u ./id_ed25519
    ```
-2. **A passphrase per repo** (keep a copy somewhere safe: without it the
-   repo can't be read):
+2. **A passphrase per backed-up host**, used for all of its repos (keep a
+   copy somewhere safe: without it the repos can't be read):
    ```sh
    head -c 32 /dev/urandom | base64 > laptop.pass
-   podman secret create borg-cube-passphrase-laptop ./laptop.pass
+   podman secret create borg-cube-passphrase-laptop.lan ./laptop.pass
    ```
 3. **The config**, in a directory (a single-file bind mount can keep
    showing the old file after an editor saves by rename): start from [examples/config.toml](examples/config.toml). For each
    client, `borg-cube keyscan <hostname>` prints its `host_key` line; check
    the fingerprint on the machine itself.
 4. **Run it**: [examples/borg-cube.container](examples/borg-cube.container)
-   (Quadlet) or [examples/compose.yaml](examples/compose.yaml). By hand:
+   (Quadlet) or [examples/compose.yaml](examples/compose.yaml). By hand
+   (with `[vault.localhost] path = "/srv/borg"`):
    ```sh
    podman run -d --name borg-cube --hostname borg-cube --stop-timeout 60 \
      --restart unless-stopped -p 127.0.0.1:8484:8484 -e TZ=Europe/Berlin \
      -v ./etc:/etc/borg-cube:ro -v borg-cube-state:/var/lib/borg-cube \
      -v ./repos:/srv/borg --tmpfs /run/borg-cube:mode=0700 \
-     --secret borg-cube-ssh-key,mode=0400 --secret borg-cube-passphrase-laptop \
+     --secret borg-cube-ssh-key,mode=0400 --secret borg-cube-passphrase-laptop.lan \
      ghcr.io/svirpridon/borg-cube:latest
    ```
    Keep the fixed `--hostname` and the 60 s stop timeout: running backups
    get time to save a checkpoint when the host shuts down.
 
-   `/srv/borg` must not be empty for borg-cube to create local repos on
-   its own (a mounted ext4 disk has `lost+found`; an empty directory looks
-   like a disk that didn't mount). On a fresh, empty volume, create the
-   first repo with `borg-cube msg init <repo>`.
+   The local vault's `path` must not be empty for borg-cube to create
+   local repos on its own (a mounted ext4 disk has `lost+found`; an empty
+   directory looks like a disk that didn't mount). On a fresh, empty
+   volume, create the first repo with `borg-cube msg init <host> localhost`.
 5. **Log in to the web UI**: on first start the log shows
    `SETUP: open https://…/setup#<token>`. Open it and register a passkey;
    then log in. (`borg-cube msg setup-url` reprints the link.) Lost every
@@ -103,9 +104,9 @@ Install the server's key with forwarding allowed and everything else off:
 restrict,port-forwarding ssh-ed25519 AAAA… borg-cube
 ```
 
-Then pick a login mode (only `ssh.user` and `borg_command` differ):
+Then pick a login mode (only `user` and `borg_command` differ):
 
-| Mode | `ssh.user` | `borg_command` ends with | Backs up |
+| Mode | `user` | `borg_command` ends with | Backs up |
 |---|---|---|---|
 | Root | `root` | `borg` | everything (`PermitRootLogin prohibit-password`) |
 | User + sudo | `backup` | `sudo --preserve-env=BORG_PASSPHRASE,BORG_RSH,BORG_REPO borg` | everything |
@@ -138,7 +139,7 @@ next one resumes from borg's checkpoint.
 
 **Mounting** (restore) needs FUSE on the client: `/dev/fuse`, `fusermount`
 (or `fusermount3`), and borg built with llfuse or pyfuse3. Mounts appear
-at `<home>/borg-cube/<repo>` (or the host's `mount_point`); the parent dir
+at `<home>/borg-cube/<vault>` (or the host's `mount_point`); the parent dir
 is made 0700. Through sudo the mount belongs to root and is mounted with
 `allow_other`, but file permissions still apply, so the login user sees
 only what it could read anyway. borg's cache lives in the login user's
@@ -151,10 +152,12 @@ only what it could read anyway. borg's cache lives in the login user's
 2. Get the host key with `borg-cube keyscan zh1234.rsync.net` and compare
    the fingerprint with
    [rsync.net's published fingerprints](https://www.rsync.net/resources/fingerprints.txt).
-3. Configure the repo with `remote = { user, host, path, borg_path, host_key }`.
-   `borg_path` names the borg 1.x binary on the repo host (rsync.net
-   provides several, e.g. `borg14`); `path` is relative to the account's
-   home.
+3. Add it as a vault: `[vault."zh1234.rsync.net"]` with `user`,
+   `borg_path` and `host_key`, and list it in a host's `vaults`.
+   `borg_path` names the borg 1.x binary on the vault (rsync.net provides
+   several, e.g. `borg14`). Each host's repo goes in a directory named
+   after the host, in the account's home, or under `path` (relative to
+   the home) if set.
 
 The server's key can prune, so whoever controls the server can destroy the
 offsite copy.
@@ -166,20 +169,22 @@ the container: `podman exec borg-cube borg-cube msg …`); `--json` prints
 the daemon's replies as JSON.
 
 ```sh
-borg-cube msg status                   # hosts, targets, repos, mounts, frozen repos
-borg-cube msg run laptop --wait        # back up host laptop now
-borg-cube msg log <run> -f             # follow a run's log
-borg-cube msg archives laptop-offsite  # a repo's archives
-borg-cube msg mount laptop <archive>   # on host laptop; leave out the archive for all of them
-borg-cube msg unmount laptop
-borg-cube msg restore laptop <archive> /home/me/docs   # into ~/borg-cube-restore/…
-borg-cube msg check laptop-offsite --wait
-borg-cube msg event-stream             # everything as it happens
+borg-cube msg status                         # hosts, targets, repos, mounts, frozen repos
+borg-cube msg run laptop.lan --wait          # back up laptop.lan now (all its vaults)
+borg-cube msg log <run> -f                   # follow a run's log
+borg-cube msg archives laptop.lan zh1234.rsync.net   # the archives in one of its repos
+borg-cube msg mount laptop.lan <archive>     # leave out the archive for all of them
+borg-cube msg unmount laptop.lan
+borg-cube msg restore laptop.lan <archive> /home/me/docs   # into ~/borg-cube-restore/…
+borg-cube msg check laptop.lan zh1234.rsync.net --wait
+borg-cube msg event-stream                   # everything as it happens
 ```
 
-Commands that act on a host (`mount`, `unmount`, `extend`, `restore`) use
-the host's first repo; `--repo laptop-offsite` picks another. Repo
-commands (`archives`, `check`, `prune`, …) take the repo's name.
+A repo is a host's backups in one vault; its id is `<host>@<vault>`.
+Commands take the host and, optionally, the vault (positional for
+`run`, `archives`, `init`, `prune`, `compact`, `check`, `unfreeze`,
+`break-lock`; `--vault` for `mount`, `unmount`, `extend`, `restore`).
+Without one they use the host's first vault (`run`: all of them).
 
 `borg-cube msg --help` lists them all. The config is read once at
 startup: after editing it, check it with `borg-cube validate`, then
@@ -187,18 +192,19 @@ restart the container. A broken config stops the daemon from starting.
 
 **New repos are created for you**: when the daemon starts, each repo gets
 an `init` run that adopts it if it's
-there and creates it if not. A local repo is only created if `/srv/borg`
-already holds something, so a disk that didn't mount doesn't get a fresh
-empty repo; `msg init <repo>` creates one regardless.
+there and creates it if not. A local repo is only created if the local
+vault's directory already holds something, so a disk that didn't mount
+doesn't get a fresh empty repo; `msg init <host> localhost` creates one
+regardless.
 
 **A frozen repo** means an archive vanished without borg-cube pruning it —
 a client deleted it through its tunnel. Prune, compact and check stop for
 that repo. With append-only repos (the default) the deletion can be rolled
 back: see borg's documentation on append-only mode. Then
-`borg-cube msg unfreeze <repo>` accepts the repo as it is.
+`borg-cube msg unfreeze <host> <vault>` accepts the repo as it is.
 
 **A stale lock** on a remote repo (after a crash) makes jobs fail with a
-lock timeout; `borg-cube msg break-lock <repo>` clears it. Local repos'
+lock timeout; `borg-cube msg break-lock <host> <vault>` clears it. Local repos'
 stale locks are cleared at startup.
 
 ## Development

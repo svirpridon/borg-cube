@@ -14,14 +14,13 @@ services:
     volumes:
       - ./etc:/etc/borg-cube:ro   # the directory (editors save by rename); restart after edits
       - state:/var/lib/borg-cube
-      - ./repos:/srv/borg
+      - ./repos:/srv/borg           # [vault.localhost] path = "/srv/borg"
     tmpfs:
       - /run/borg-cube:mode=0700
     secrets:
       - borg-cube-ssh-key
-      - borg-cube-passphrase-laptop
-      - borg-cube-passphrase-laptop-offsite
-      - borg-cube-passphrase-desktop
+      - borg-cube-passphrase-laptop.lan     # one per [backup.…], for all its repos
+      - borg-cube-passphrase-desktop.lan
 
 volumes:
   state:
@@ -29,9 +28,7 @@ volumes:
 secrets:
   borg-cube-ssh-key:
     file: ./secrets/id_ed25519      # mounted as is: keep it mode 0600 (ssh refuses more)
-  borg-cube-passphrase-laptop:
+  borg-cube-passphrase-laptop.lan:
     file: ./secrets/laptop.pass
-  borg-cube-passphrase-laptop-offsite:
-    file: ./secrets/laptop-offsite.pass
-  borg-cube-passphrase-desktop:
+  borg-cube-passphrase-desktop.lan:
     file: ./secrets/desktop.pass

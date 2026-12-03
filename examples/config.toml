@@ -14,35 +14,43 @@ exclude = [
 [web]
 origin = "https://backup.example.com"   # what the browser uses; sets the passkey RP ID
 
-# ---------------------------------------------------------------- repos
-# A repo is local (/srv/borg/<name>) unless it has `remote`. Each needs the
-# secret borg-cube-passphrase-<name>. borg-cube creates a new repo itself
-# (a local one only if /srv/borg isn't empty; else `msg init <name>`).
+# ---------------------------------------------------------------- vaults
+# Where repos live. Each backup host gets one repo per vault it lists, in a
+# directory named after the host: <path>/<backup name>. borg-cube creates a
+# new repo itself (a local one only if the localhost path isn't empty; else
+# `msg init <host> localhost`). The settings below apply to every repo in
+# the vault.
 
-[repos.laptop]
+[vault.localhost]                       # the server's own disk; leave it out for no local backups
+path = "/srv/borg"                      # in the container (mount a volume here)
 
-[repos.laptop-offsite]
-remote = { user = "zh1234", host = "zh1234.rsync.net", path = "borg/laptop", borg_path = "borg14",
-           host_key = "ssh-ed25519 AAAAC3Nza…" }   # check against rsync.net's published fingerprints
+[vault."zh1234.rsync.net"]              # the key is the ssh host (or set host = …)
+user      = "zh1234"
+borg_path = "borg14"
+host_key  = "ssh-ed25519 AAAAC3Nza…"    # check against rsync.net's published fingerprints
+# path: the root on the remote, relative to the home; default: the home itself
 retention = { daily = 14, weekly = 8, monthly = 24 }
 
-[repos.desktop]
-
-# ---------------------------------------------------------------- hosts
+# ---------------------------------------------------------------- backups
+# The machines backed up. The key is the ssh host (or set host = …) and the
+# repo directory name. Each needs the secret borg-cube-passphrase-<key>, used
+# for all of its repos.
 # host_key: run `borg-cube keyscan <hostname>` and check the fingerprint on
 # the machine (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub).
 
-[hosts.desktop]                            # plain user: only my own files
-repos        = ["desktop"]
-ssh          = { user = "me", host = "desktop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
+[backup."desktop.lan"]                  # plain user: only my own files
+vaults       = ["localhost"]
+user         = "me"
+host_key     = "ssh-ed25519 AAAAC3Nza…"
 borg_command = ["systemd-inhibit", "--what=sleep:idle", "--who=borg-cube", "--why=backup", "borg"]
 sources      = ["/home/me"]
 
-[hosts.laptop]                             # user + sudo: everything, local + offsite
-repos        = ["laptop", "laptop-offsite"]   # run in this order
-ssh          = { user = "backup", host = "laptop.lan", host_key = "ssh-ed25519 AAAAC3Nza…" }
-schedule     = "0 */2 * * *"                  # becomes due every 2 hours
-schedules    = { laptop-offsite = "0 3 * * *" }   # …but the offsite copy daily
+[backup."laptop.lan"]                   # user + sudo: everything, local + offsite
+vaults       = ["localhost", "zh1234.rsync.net"]   # run in this order
+user         = "backup"
+host_key     = "ssh-ed25519 AAAAC3Nza…"
+schedule     = "0 */2 * * *"                       # becomes due every 2 hours
+schedules    = { "zh1234.rsync.net" = "0 3 * * *" }  # …but the offsite copy daily
 wake_on_lan  = { mac = "aa:bb:cc:dd:ee:ff", broadcast = "192.168.1.255" }
 borg_command = [
   "systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=borg-cube",

@@ -28,20 +28,20 @@ impl Target {
     /// A client, under its host's known_hosts alias.
     pub fn host(h: &Host) -> Target {
         Target {
-            user: h.ssh.user.clone(),
-            host: h.ssh.host.clone(),
-            port: h.ssh.port,
+            user: h.user.clone(),
+            host: h.host.clone(),
+            port: h.port,
             alias: hostkeys::host_alias(&h.name),
         }
     }
 
-    /// A remote repo's host, under the repo's known_hosts alias.
+    /// A remote vault, under the vault's known_hosts alias.
     pub fn repo(repo: &Repo, r: &Remote) -> Target {
         Target {
             user: r.user.clone(),
             host: r.host.clone(),
             port: r.port,
-            alias: hostkeys::repo_alias(&repo.name),
+            alias: hostkeys::vault_alias(&repo.vault),
         }
     }
 
@@ -289,7 +289,7 @@ mod tests {
             user: "me".into(),
             host: "laptop.lan".into(),
             port: 2222,
-            alias: "borg-cube.host.laptop".into(),
+            alias: "borg-cube.backup.laptop".into(),
         }
     }
 
@@ -303,7 +303,7 @@ mod tests {
             "-o GlobalKnownHostsFile=/dev/null",
             "-o StrictHostKeyChecking=yes",
             "-o BatchMode=yes",
-            "-o HostKeyAlias=borg-cube.host.laptop",
+            "-o HostKeyAlias=borg-cube.backup.laptop",
             "-p 2222",
         ] {
             assert!(a.contains(want), "missing {want} in {a}");
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn explains_common_failures() {
         assert!(explain("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.", &t())
-            .starts_with("host key mismatch for borg-cube.host.laptop"));
+            .starts_with("host key mismatch for borg-cube.backup.laptop"));
         assert!(explain("mux_client_forward: forwarding request failed: remote port forwarding failed for listen path /tmp/x", &t())
             .contains("AllowTcpForwarding remote"));
         assert!(

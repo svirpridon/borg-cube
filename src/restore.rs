@@ -67,8 +67,7 @@ impl Restore {
             Ok(g) => g,
             Err(r) => return Finished::stopped(r),
         };
-        let name = format!("{}-restore-{}", host.name, repo.name);
-        let m = match client::connect(d, host, &name, run, stop).await {
+        let m = match client::connect(d, host, run, stop).await {
             Ok(m) => m,
             Err(e) => return e.into(),
         };
@@ -95,7 +94,7 @@ impl Restore {
             None => format!(
                 "{}/borg-cube-restore/{}-{}",
                 t.preflight.home.trim_end_matches('/'),
-                repo.name,
+                repo.vault,
                 fmt_time(now()).replace(':', "-")
             ),
         };

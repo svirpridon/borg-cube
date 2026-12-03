@@ -47,7 +47,7 @@ pub async fn session(
     mut stop: Stop,
 ) -> Vec<String> {
     let first = runs[0].1.clone();
-    let master = match client::connect(&d, &host, &host.name, &first, &mut stop).await {
+    let master = match client::connect(&d, &host, &first, &mut stop).await {
         Ok(m) => m,
         Err(e) => {
             for (_, run) in &runs {
@@ -201,8 +201,8 @@ fn create_error(
     if last_error.is_some_and(borg::is_missing_repo_error) {
         e.push_str(&format!(
             " (borg-cube creates repos when it starts: see that init run's log, \
-             or run `borg-cube msg init {}`)",
-            repo.name
+             or run `borg-cube msg init {} {}`)",
+            repo.host, repo.vault
         ));
     }
     Some(e)

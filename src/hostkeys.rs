@@ -7,31 +7,29 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::config::{Config, RepoLocation};
+use crate::config::Config;
 
 pub fn host_alias(host: &str) -> String {
-    format!("borg-cube.host.{host}")
+    format!("borg-cube.backup.{host}")
 }
 
-pub fn repo_alias(repo: &str) -> String {
-    format!("borg-cube.repo.{repo}")
+pub fn vault_alias(vault: &str) -> String {
+    format!("borg-cube.vault.{vault}")
 }
 
-/// One line per key, under the alias of the host or repo it belongs to, so
+/// One line per key, under the alias of the backup or vault it belongs to, so
 /// a changed DNS name, IP or port doesn't matter, and one machine's key
 /// can't vouch for another.
 pub fn known_hosts(cfg: &Config) -> String {
     let mut s = String::new();
     for h in cfg.hosts.values() {
-        for k in &h.ssh.host_keys {
+        for k in &h.host_keys {
             let _ = writeln!(s, "{} {k}", host_alias(&h.name));
         }
     }
-    for r in cfg.repos.values() {
-        if let RepoLocation::Remote(rem) = &r.location {
-            for k in &rem.host_keys {
-                let _ = writeln!(s, "{} {k}", repo_alias(&r.name));
-            }
+    for v in cfg.vaults.values() {
+        for k in &v.host_keys {
+            let _ = writeln!(s, "{} {k}", vault_alias(&v.name));
         }
     }
     s
@@ -111,12 +109,15 @@ mod tests {
             r#"
 [web]
 origin = "https://b.example.com"
-[repos.l]
-[repos.off]
-remote = {{ user = "u", host = "rsync.example.net", path = "borg/l", host_key = "{k3}" }}
-[hosts.laptop]
-repos = ["l", "off"]
-ssh = {{ user = "me", host = "laptop.lan", host_key = ["{k1}", "{k2}"] }}
+[vault.localhost]
+path = "/srv/borg"
+[vault."rsync.example.net"]
+user = "u"
+host_key = "{k3}"
+[backup."laptop.lan"]
+vaults = ["localhost", "rsync.example.net"]
+user = "me"
+host_key = ["{k1}", "{k2}"]
 sources = ["/home"]
 "#
         ))
@@ -124,7 +125,8 @@ sources = ["/home"]
         assert_eq!(
             known_hosts(&cfg),
             format!(
-                "borg-cube.host.laptop {k1}\nborg-cube.host.laptop {k2}\nborg-cube.repo.off {k3}\n"
+                "borg-cube.backup.laptop.lan {k1}\nborg-cube.backup.laptop.lan {k2}\n\
+                 borg-cube.vault.rsync.example.net {k3}\n"
             )
         );
     }
