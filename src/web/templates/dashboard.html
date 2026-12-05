@@ -31,7 +31,7 @@
         {% if t.running %}<a href="/runs/{{ t.running }}"><span class="st run">running</span></a>
         {% elif t.due %}<span class="st warn">due</span>
         {% elif t.next_due %}<span class="muted">next {{ t.next_due|until }}</span>{% endif %}
-        {% if t.last_error and (not t.last_success or t.last_attempt > t.last_success) %}<div class="err-text">{{ t.last_error }}</div>{% endif %}
+        {% if t.last_error and not t.running and (not t.last_success or t.last_attempt > t.last_success) %}<div class="err-text">{{ t.last_error }}</div>{% endif %}
       </td>
       <td class="actions">{{ m.btn("mount", "Mount on " ~ h.name, back, host=h.name, repo=t.repo) }}</td>
     </tr>

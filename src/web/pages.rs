@@ -181,3 +181,48 @@ pub async fn style_css() -> Response {
     let css = include_str!("static/style.css");
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], css).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{HostStatus, Status, TargetStatus};
+
+    fn dashboard_with(running: Option<&str>) -> String {
+        let s = Status {
+            version: "0".into(),
+            shutting_down: false,
+            hosts: vec![HostStatus {
+                name: "h".into(),
+                targets: vec![TargetStatus {
+                    repo: "h@v".into(),
+                    vault: "v".into(),
+                    last_success: None,
+                    running: running.map(Into::into),
+                    last_attempt: Some(1),
+                    last_error: Some("boom".into()),
+                    due: true,
+                    next_due: None,
+                }],
+                next_probe: None,
+                unreachable: None,
+            }],
+            repos: vec![],
+            running: vec![],
+            mounts: vec![],
+            setup_mode: false,
+        };
+        let frozen: Vec<()> = vec![];
+        env()
+            .get_template("dashboard.html")
+            .and_then(|t| t.render(context! { s => v(&s), frozen => v(&frozen), back => "/" }))
+            .unwrap()
+    }
+
+    #[test]
+    fn failure_shows_until_the_next_attempt_runs() {
+        assert!(dashboard_with(None).contains("boom"));
+        let running = dashboard_with(Some("r1"));
+        assert!(running.contains("running"));
+        assert!(!running.contains("boom"));
+    }
+}
