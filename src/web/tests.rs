@@ -484,3 +484,56 @@ async fn reset_forgets_passkeys_and_sessions() {
     // and a new passkey can be registered with the new token
     register(&d, &Authenticator::new()).await;
 }
+
+#[tokio::test]
+async fn monitor_urls_need_no_login_and_leak_nothing() {
+    let d = daemon();
+    let (ok, down) = (StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE);
+    let check = |path: &'static str, code: StatusCode, body: &'static str| {
+        let d = d.clone();
+        async move {
+            let r = send(&d, get(path, None)).await;
+            assert_eq!((r.status, r.body.trim()), (code, body), "{path}");
+            assert!(r.headers.get(header::SET_COOKIE).is_none());
+        }
+    };
+    check("/health", ok, "ok").await;
+    // never backed up: late
+    check("/health/backups", down, "late").await;
+    check("/health/backups/laptop", down, "late").await;
+    check("/health/backups/laptop/localhost", down, "late").await;
+    check("/health/backups/nope", StatusCode::NOT_FOUND, "unknown").await;
+    check(
+        "/health/backups/laptop/nope",
+        StatusCode::NOT_FOUND,
+        "unknown",
+    )
+    .await;
+
+    d.db.record_attempt("laptop", "laptop@localhost", now(), true, None)
+        .unwrap();
+    check("/health/backups", ok, "ok").await;
+    check("/health/backups/laptop/localhost", ok, "ok").await;
+
+    // a failed check, then a frozen repo, then a failed backup: the worst wins
+    d.db.record_check("laptop@localhost", now(), false).unwrap();
+    check("/health/backups/laptop", down, "check-failed").await;
+    d.db.freeze("laptop@localhost", now(), "archive vanished: /secret/path")
+        .unwrap();
+    check("/health/backups/laptop", down, "frozen").await;
+    d.db.record_attempt(
+        "laptop",
+        "laptop@localhost",
+        now() + 1,
+        false,
+        Some("ssh: /secret/path"),
+    )
+    .unwrap();
+    check("/health/backups", down, "failed").await;
+
+    // the rest of the UI still needs a login
+    assert_eq!(
+        send(&d, get("/healthz", None)).await.status,
+        StatusCode::SEE_OTHER
+    );
+}

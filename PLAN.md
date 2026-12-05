@@ -542,6 +542,26 @@ frozen repos and overdue targets) is left out of v1. If it's added, it
 should send through `curl -K -` so no URL or token ends up on a command
 line.
 
+## Monitoring
+
+For an outside monitor such as Uptime Kuma (HTTP monitor, "up" on 2xx).
+No login and no token (decided 2026-12-04): each URL answers 200 or 503
+with one word, never error text, paths, archive names or logs. Anyone who
+can reach the port learns whether a named host or vault is healthy, and can
+probe host names by guessing (unknown → 404).
+
+| URL | 200 when | 503 body |
+|---|---|---|
+| `/health` | the daemon is healthy (as `msg health`) | `unhealthy` |
+| `/health/backups` | every target is ok | the worst below |
+| `/health/backups/<host>` | the host's targets are ok | the worst below |
+| `/health/backups/<host>/<vault>` | that target is ok | the worst below |
+
+From worst: `failed` (the last attempt failed), `frozen`, `check-failed`
+(the last `borg check` failed), `late` (the schedule fired twice since the
+last success, or never backed up); else `ok`. A running backup doesn't
+change the answer until it ends. `<host>` is the `[backup.X]` key.
+
 ## SQLite
 
 ```sql
@@ -602,7 +622,8 @@ no htmx, no JS build step. Every button is a plain HTML form POST.
 ### Auth: passkeys only, no passwords
 
 The UI can mount any archive on a client and shows run logs (file names),
-so every page except the login and setup pages requires a session. A reverse proxy is assumed for TLS, **not**
+so every page except the login and setup pages and the monitoring URLs
+(see "Monitoring") requires a session. A reverse proxy is assumed for TLS, **not**
 for auth.
 
 - **Passkeys are in SQLite** (`passkeys`): a name, `webauthn-rs`'s

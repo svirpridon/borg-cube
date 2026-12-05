@@ -207,6 +207,25 @@ back: see borg's documentation on append-only mode. Then
 lock timeout; `borg-cube msg break-lock <host> <vault>` clears it. Local repos'
 stale locks are cleared at startup.
 
+## Monitoring (Uptime Kuma etc.)
+
+These URLs need no login. Each answers `200 ok` when healthy, or `503`
+with one word saying what's wrong (`failed`, `frozen`, `check-failed`,
+`late`, or `unhealthy` for the daemon). They never show error text or
+paths. Point an HTTP monitor at whichever you want:
+
+```
+https://backup.example.com/health                          # the daemon itself
+https://backup.example.com/health/backups                  # every target
+https://backup.example.com/health/backups/laptop.lan       # one host
+https://backup.example.com/health/backups/laptop.lan/zh1234.rsync.net   # one target
+```
+
+"Late" means the schedule has fired twice since the last success, so an
+hourly target that sleeps overnight goes late; give such monitors a
+schedule-appropriate retry count, or watch the host's daily offsite target
+instead.
+
 ## Development
 
 ```sh

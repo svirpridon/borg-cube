@@ -35,6 +35,7 @@ use crate::db::Db;
 use crate::ipc::{self, Request};
 use crate::paths;
 
+mod monitor;
 mod pages;
 
 /// The setup token is valid this long (and only until a passkey is
@@ -188,6 +189,10 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/setup/verify", post(setup_verify))
         .route("/passkeys/options", post(passkey_options))
         .route("/passkeys/verify", post(passkey_verify))
+        .route("/health", get(monitor::daemon))
+        .route("/health/backups", get(monitor::all))
+        .route("/health/backups/{host}", get(monitor::host))
+        .route("/health/backups/{host}/{vault}", get(monitor::target))
         .route("/static/app.js", get(pages::app_js))
         .route("/static/style.css", get(pages::style_css))
         .layer(middleware::from_fn_with_state(d.clone(), guard))
@@ -200,6 +205,8 @@ fn is_public(path: &str) -> bool {
         || path == "/setup"
         || path.starts_with("/setup/")
         || path.starts_with("/static/")
+        || path == "/health"
+        || path.starts_with("/health/")
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
