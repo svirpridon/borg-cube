@@ -9,7 +9,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 
 use crate::daemon::{fmt_bytes, fmt_secs, fmt_time, now};
-use crate::ipc::{Event, MountInfo, Reply, Request, Response, RunInfo, RunKind, RunStatus, Status};
+use crate::ipc::{
+    Event, Health, MountInfo, Reply, Request, Response, RunInfo, RunKind, RunStatus, Status,
+};
 use crate::paths;
 
 pub const EXIT_FAILED: i32 = 1;
@@ -382,7 +384,11 @@ fn print_status(s: &Status) {
             if let Some(r) = &t.running {
                 extra.push_str(&format!("  running {r}"));
             } else if t.due {
-                extra.push_str("  DUE");
+                extra.push_str(if t.health == Health::Late {
+                    "  LATE"
+                } else {
+                    "  DUE"
+                });
             } else if let Some(n) = t.next_due {
                 extra.push_str(&format!("  next {}", fmt_time(n)));
             }

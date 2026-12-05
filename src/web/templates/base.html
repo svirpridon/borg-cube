@@ -12,9 +12,9 @@
   <a class="brand" href="/">borg-cube</a>
   {% if nav %}
   <nav>
-    <a href="/">Dashboard</a>
-    <a href="/runs">Runs</a>
-    <a href="/passkeys/new">Passkeys</a>
+    <a href="/"{% if here == "dash" %} aria-current="page"{% endif %}>Dashboard</a>
+    <a href="/runs"{% if here == "runs" %} aria-current="page"{% endif %}>Runs</a>
+    <a href="/passkeys/new"{% if here == "passkeys" %} aria-current="page"{% endif %}>Passkeys</a>
     <form method="post" action="/logout"><button class="link">Log out</button></form>
   </nav>
   {% endif %}

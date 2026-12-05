@@ -11,30 +11,56 @@
 </div>
 {% endfor %}
 
+{% if sum.targets %}
+{% set worst = "bad" if sum.failed else ("warn" if sum.late else "ok") %}
+<p class="summary"><span class="dot {{ worst }}"></span>
+  {% if sum.ok == sum.targets %}All {{ sum.targets }} targets healthy{% else %}{{ sum.ok }} of {{ sum.targets }} targets healthy{% if sum.late %} · <span class="warn-text">{{ sum.late }} late</span>{% endif %}{% if sum.failed %} · <span class="err-text">{{ sum.failed }} failed</span>{% endif %}{% endif %}
+  {% if sum.running %} · {{ sum.running }} running{% endif %}
+  {% if sum.newest %}<span class="muted"> · newest backup {{ sum.newest|ago|short }} ago{% if sum.never %} · some never backed up{% elif sum.oldest != sum.newest %} · oldest {{ sum.oldest|ago|short }} ago{% endif %}</span>{% endif %}
+</p>
+{% endif %}
+
 <h2>Hosts</h2>
 {% for h in s.hosts %}
 <section class="card">
   <div class="row">
     <h3>{{ h.name }}</h3>
     {% if h.unreachable %}<span class="st bad" title="{{ h.unreachable }}">unreachable</span>{% endif %}
-    {% if h.next_probe %}<span class="muted">next probe {{ h.next_probe|until }}</span>{% endif %}
+    {% if h.next_probe %}<span class="muted">next probe in {{ h.next_probe|until }}</span>{% endif %}
     <span class="grow"></span>
     {{ m.btn("run", "Back up now", back, host=h.name) }}
   </div>
-  <table>
-    <tr><th>Vault</th><th>Last success</th><th>State</th><th></th></tr>
+  <table class="targets">
+    <tr><th class="c-vault">Vault</th><th class="c-last">Last success</th><th class="c-next">Next</th><th class="c-num">Archives</th><th class="c-check">Check</th><th class="c-act"></th></tr>
     {% for t in h.targets %}
-    <tr>
-      <td><a href="/repos/{{ t.repo }}">{{ t.vault }}</a></td>
-      <td>{% if t.last_success %}{{ t.last_success|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
+    {% set r = repos[t.repo] %}
+    {% set show_err = t.last_error and not t.running and t.health == "failed" %}
+    <tr{% if show_err %} class="has-sub"{% endif %}>
+      <td>
+        {% if t.running %}<span class="dot run" title="backing up"></span>
+        {% elif t.health == "failed" %}<span class="dot bad" title="the last attempt failed"></span>
+        {% elif t.health == "late" %}<span class="dot warn" title="{% if t.last_success %}missed two or more scheduled backups{% else %}never backed up{% endif %}"></span>
+        {% else %}<span class="dot ok" title="on schedule"></span>{% endif %}
+        <a href="/repos/{{ t.repo }}" title="{{ r.location if r else t.repo }}">{{ t.vault }}</a>
+        {% if t.vault == local %}<span class="muted small">server disk</span>{% endif %}
+        {% if r and r.frozen %}<span class="st bad">frozen</span>{% endif %}
+        {% if r and r.busy and not t.running %}<span class="st run small" title="{{ r.busy }}">busy</span>{% endif %}
+      </td>
+      <td>{% if t.last_success %}<span title="{{ t.last_success|time }}">{{ t.last_success|ago|short }} ago</span>{% else %}<span class="muted">never</span>{% endif %}</td>
       <td>
         {% if t.running %}<a href="/runs/{{ t.running }}"><span class="st run">running</span></a>
-        {% elif t.due %}<span class="st warn">due</span>
-        {% elif t.next_due %}<span class="muted">next {{ t.next_due|until }}</span>{% endif %}
-        {% if t.last_error and not t.running and (not t.last_success or t.last_attempt > t.last_success) %}<div class="err-text">{{ t.last_error }}</div>{% endif %}
+        {% elif t.due %}<span class="st" title="the schedule has fired; waiting for the host">due</span>
+        {% elif t.next_due %}<span title="{{ t.next_due|time }}">in {{ t.next_due|until|short }}</span>
+        {% else %}<span class="muted">manual</span>{% endif %}
       </td>
-      <td class="actions">{{ m.btn("mount", "Mount on " ~ h.name, back, host=h.name, repo=t.repo) }}</td>
+      <td>{% if r %}{{ r.archives }}{% endif %}</td>
+      <td>{% if r %}
+        {% if r.last_check %}<span class="st {{ 'ok' if r.last_check_ok else 'bad' }}" title="{{ r.last_check|time }}">{{ "ok" if r.last_check_ok else "failed" }}</span> <span class="small">{{ r.last_check|ago|short }} ago</span>{% else %}<span class="muted">never</span>{% endif %}
+        {% if r.next_check %}<div class="muted small" title="{{ r.next_check|time }}">next in {{ r.next_check|until|short }}</div>{% endif %}
+      {% endif %}</td>
+      <td class="actions">{{ m.btn("mount", "Mount", back, host=h.name, repo=t.repo, cls="secondary", title="Mount " ~ t.vault ~ " on " ~ h.name) }}</td>
     </tr>
+    {% if show_err %}<tr class="sub"><td colspan="6"><div class="err-text">{{ t.last_error }}</div></td></tr>{% endif %}
     {% endfor %}
   </table>
 </section>
@@ -73,18 +99,5 @@
 </table>
 {% endif %}
 
-<h2>Repos</h2>
-<table>
-  <tr><th>Repo</th><th>Where</th><th>Archives</th><th>Check</th><th>Busy</th></tr>
-  {% for r in s.repos %}
-  <tr>
-    <td><a href="/repos/{{ r.name }}">{{ r.host }} → {{ r.vault }}</a>{% if r.frozen %} <span class="st bad">frozen</span>{% endif %}</td>
-    <td>{{ r.location }}</td>
-    <td>{{ r.archives }}</td>
-    <td>{% if r.last_check %}{% if r.last_check_ok %}<span class="st ok">ok</span>{% else %}<span class="st bad">failed</span>{% endif %} {{ r.last_check|ago }} ago{% else %}<span class="muted">never</span>{% endif %}</td>
-    <td>{% if r.busy %}<span class="muted">{{ r.busy }}</span>{% endif %}</td>
-  </tr>
-  {% endfor %}
-</table>
 <p class="muted">borg-cube {{ s.version }}</p>
 {% endblock %}

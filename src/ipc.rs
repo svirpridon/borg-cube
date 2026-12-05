@@ -224,6 +224,19 @@ pub struct TargetStatus {
     pub due: bool,
     /// The schedule's next fire time.
     pub next_due: Option<u64>,
+    #[serde(default)]
+    pub health: Health,
+}
+
+/// A target at a glance: its last attempt failed, its schedule has fired
+/// twice since its last success, or neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    #[default]
+    Ok,
+    Late,
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -62,6 +62,21 @@ pub fn target_due(schedule: &str, now: u64, last_success: Option<u64>) -> bool {
     }
 }
 
+/// A target is late when its schedule has fired at least twice since its
+/// last success (or it has never succeeded): one missed backup is normal
+/// for a machine that sleeps, two are worth a look.
+pub fn target_late(schedule: &str, now: u64, last_success: Option<u64>) -> bool {
+    if schedule == MANUAL {
+        return false;
+    }
+    let Some(last) = last_success else {
+        return true;
+    };
+    prev_fire(schedule, now)
+        .and_then(|p| prev_fire(schedule, p.saturating_sub(1)))
+        .is_some_and(|f| f > last)
+}
+
 /// A check is due when its schedule has fired since the last check, or
 /// (never checked) since borg-cube first saw the repo.
 pub fn check_due(schedule: &str, now: u64, last_check: Option<u64>, first_seen: u64) -> bool {
@@ -319,6 +334,20 @@ schedules = { off = "manual" }
         // manual: never
         assert!(!target_due(MANUAL, T, None));
         assert_eq!(next_fire(MANUAL, T), None);
+    }
+
+    #[test]
+    fn late_after_two_missed_fire_times() {
+        let hourly = "0 * * * *";
+        let last = prev_fire(hourly, T).unwrap();
+        assert!(!target_late(hourly, T, Some(last + 1)));
+        // one fire missed: due, not late
+        assert!(target_due(hourly, T + 3600, Some(last + 1)));
+        assert!(!target_late(hourly, T + 3600, Some(last + 1)));
+        // two missed: late
+        assert!(target_late(hourly, T + 2 * 3600, Some(last + 1)));
+        assert!(target_late(hourly, T, None));
+        assert!(!target_late(MANUAL, T, None));
     }
 
     #[test]

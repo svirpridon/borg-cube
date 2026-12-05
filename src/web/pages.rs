@@ -1,5 +1,6 @@
 //! Server-rendered pages (minijinja templates embedded in the binary).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path, Query, State};
@@ -9,8 +10,9 @@ use minijinja::{Environment, Value, context};
 use serde::Deserialize;
 
 use super::{has_passkeys, logged_in};
+use crate::config::LOCALHOST;
 use crate::daemon::{Daemon, fmt_bytes, fmt_secs, fmt_time, now};
-use crate::ipc::{Request, Response as Reply};
+use crate::ipc::{Health, Request, Response as Reply, Status};
 
 const TEMPLATES: &[(&str, &str)] = &[
     ("base.html", include_str!("templates/base.html")),
@@ -35,6 +37,10 @@ fn env() -> &'static Environment<'static> {
         e.add_filter("ago", |t: u64| fmt_secs(now().saturating_sub(t)));
         e.add_filter("secs", |d: u64| fmt_secs(d));
         e.add_filter("until", |t: u64| fmt_secs(t.saturating_sub(now())));
+        // a duration rounded to its two largest units ("2days 9h")
+        e.add_filter("short", |s: String| {
+            s.split(' ').take(2).collect::<Vec<_>>().join(" ")
+        });
         e.add_filter("bytes", fmt_bytes);
         // the vault part of a repo id, `<host>@<vault>`
         e.add_filter("vault", |r: String| {
@@ -65,13 +71,55 @@ pub struct Flash {
     err: Option<String>,
 }
 
-pub async fn dashboard(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Response {
-    let s = d.status();
+/// The line above the hosts: how many targets are fine, and the newest
+/// and oldest last success among them.
+#[derive(serde::Serialize, Default)]
+struct Summary {
+    targets: usize,
+    ok: usize,
+    late: usize,
+    failed: usize,
+    running: usize,
+    newest: Option<u64>,
+    oldest: Option<u64>,
+    /// Some target has never succeeded (so `oldest` isn't the whole story).
+    never: bool,
+}
+
+fn summary(s: &Status) -> Summary {
+    let mut m = Summary::default();
+    for t in s.hosts.iter().flat_map(|h| &h.targets) {
+        m.targets += 1;
+        match t.health {
+            Health::Ok => m.ok += 1,
+            Health::Late => m.late += 1,
+            Health::Failed => m.failed += 1,
+        }
+        if t.running.is_some() {
+            m.running += 1;
+        }
+        match t.last_success {
+            Some(at) => {
+                m.newest = m.newest.max(Some(at));
+                m.oldest = Some(m.oldest.map_or(at, |o| o.min(at)));
+            }
+            None => m.never = true,
+        }
+    }
+    m
+}
+
+fn dashboard_ctx(s: &Status, f: Flash) -> Value {
     let frozen: Vec<_> = s.repos.iter().filter(|r| r.frozen.is_some()).collect();
-    render(
-        "dashboard.html",
-        context! { nav => true, msg => f.msg, err => f.err, s => v(&s), frozen => v(&frozen), back => "/" },
-    )
+    let repos: BTreeMap<_, _> = s.repos.iter().map(|r| (r.name.as_str(), r)).collect();
+    context! {
+        nav => true, msg => f.msg, err => f.err, s => v(s), frozen => v(&frozen),
+        repos => v(&repos), sum => v(&summary(s)), local => LOCALHOST, back => "/", here => "dash",
+    }
+}
+
+pub async fn dashboard(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Response {
+    render("dashboard.html", dashboard_ctx(&d.status(), f))
 }
 
 pub async fn runs(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Response {
@@ -79,7 +127,7 @@ pub async fn runs(State(d): State<Arc<Daemon>>, Query(f): Query<Flash>) -> Respo
         (Ok(runs), Ok(keep)) => render(
             "runs.html",
             context! {
-                nav => true, msg => f.msg, err => f.err, runs => v(&runs),
+                nav => true, here => "runs", msg => f.msg, err => f.err, runs => v(&runs),
                 keep => v(&keep), back => "/runs",
             },
         ),
@@ -106,7 +154,7 @@ pub async fn run(
     render(
         "run.html",
         context! {
-            nav => true, msg => f.msg, err => f.err, r => v(&info),
+            nav => true, here => "runs", msg => f.msg, err => f.err, r => v(&info),
             lines => lines, back => format!("/runs/{id}"), deletable => deletable,
         },
     )
@@ -138,7 +186,7 @@ pub async fn repo(
     render(
         "repo.html",
         context! {
-            nav => true, msg => f.msg, err => f.err, back => format!("/repos/{repo}"),
+            nav => true, here => "dash", msg => f.msg, err => f.err, back => format!("/repos/{repo}"),
             repo => repo, host => r.host, vault => r.vault, status => v(&status),
             archives => v(&archives),
         },
@@ -146,7 +194,7 @@ pub async fn repo(
 }
 
 pub async fn passkey_new() -> Response {
-    render("passkey.html", context! { nav => true })
+    render("passkey.html", context! { nav => true, here => "passkeys" })
 }
 
 pub async fn login(State(d): State<Arc<Daemon>>, headers: HeaderMap) -> Response {
@@ -185,44 +233,104 @@ pub async fn style_css() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{HostStatus, Status, TargetStatus};
+    use crate::ipc::{HostStatus, RepoStatus, Status, TargetStatus};
 
-    fn dashboard_with(running: Option<&str>) -> String {
-        let s = Status {
+    fn target(vault: &str, health: Health, last_success: Option<u64>) -> TargetStatus {
+        TargetStatus {
+            repo: format!("h@{vault}"),
+            vault: vault.into(),
+            last_success,
+            running: None,
+            last_attempt: Some(1),
+            last_error: (health == Health::Failed).then(|| "boom".into()),
+            due: health != Health::Ok,
+            next_due: None,
+            health,
+        }
+    }
+
+    fn status(targets: Vec<TargetStatus>) -> Status {
+        let repos = (targets.iter())
+            .map(|t| RepoStatus {
+                name: t.repo.clone(),
+                host: "h".into(),
+                vault: t.vault.clone(),
+                location: format!("/srv/borg/{}", t.vault),
+                archives: 7,
+                frozen: None,
+                busy: None,
+                last_check: None,
+                last_check_ok: None,
+                next_check: Some(now() + 3 * 86400),
+            })
+            .collect();
+        Status {
             version: "0".into(),
             shutting_down: false,
             hosts: vec![HostStatus {
                 name: "h".into(),
-                targets: vec![TargetStatus {
-                    repo: "h@v".into(),
-                    vault: "v".into(),
-                    last_success: None,
-                    running: running.map(Into::into),
-                    last_attempt: Some(1),
-                    last_error: Some("boom".into()),
-                    due: true,
-                    next_due: None,
-                }],
+                targets,
                 next_probe: None,
                 unreachable: None,
             }],
-            repos: vec![],
+            repos,
             running: vec![],
             mounts: vec![],
             setup_mode: false,
-        };
-        let frozen: Vec<()> = vec![];
+        }
+    }
+
+    fn render_dash(s: &Status) -> String {
         env()
             .get_template("dashboard.html")
-            .and_then(|t| t.render(context! { s => v(&s), frozen => v(&frozen), back => "/" }))
+            .and_then(|t| t.render(dashboard_ctx(s, Flash::default())))
             .unwrap()
     }
 
     #[test]
     fn failure_shows_until_the_next_attempt_runs() {
-        assert!(dashboard_with(None).contains("boom"));
-        let running = dashboard_with(Some("r1"));
+        let mut t = target("v", Health::Failed, None);
+        assert!(render_dash(&status(vec![t.clone()])).contains("boom"));
+        t.running = Some("r1".into());
+        let running = render_dash(&status(vec![t]));
         assert!(running.contains("running"));
         assert!(!running.contains("boom"));
+    }
+
+    #[test]
+    fn summary_counts_health() {
+        let all_ok = status(vec![
+            target("a", Health::Ok, Some(now() - 300)),
+            target("b", Health::Ok, Some(now() - 1500)),
+        ]);
+        let html = render_dash(&all_ok);
+        assert!(html.contains("All 2 targets healthy"), "{html}");
+        assert!(html.contains("newest backup 5m ago"));
+        assert!(html.contains("oldest 25m ago"));
+
+        let mixed = status(vec![
+            target("a", Health::Ok, Some(now() - 300)),
+            target("b", Health::Late, None),
+            target("c", Health::Failed, Some(now() - 900)),
+        ]);
+        let html = render_dash(&mixed);
+        assert!(html.contains("1 of 3 targets healthy"), "{html}");
+        assert!(html.contains("1 late") && html.contains("1 failed"));
+        assert!(html.contains("some never backed up"));
+        assert!(html.contains("dot bad"));
+    }
+
+    #[test]
+    fn rows_carry_repo_details_and_short_mount() {
+        let html = render_dash(&status(vec![target(LOCALHOST, Health::Ok, Some(now()))]));
+        assert!(html.contains("server disk"));
+        assert!(
+            html.contains("srv&#x2f;borg&#x2f;localhost") || html.contains("/srv/borg/localhost")
+        );
+        assert!(html.contains(">Mount</button>"));
+        assert!(!html.contains("Mount on"));
+        assert!(html.contains("next in 3days"));
+        // the separate Repos table is gone
+        assert!(!html.contains("<h2>Repos</h2>"));
     }
 }

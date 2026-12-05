@@ -582,9 +582,14 @@ Server-rendered HTML (minijinja templates embedded in the binary) and one
 small vanilla JS file for the passkey ceremonies and live updates; no SPA,
 no htmx, no JS build step. Every button is a plain HTML form POST.
 
-- **Dashboard:** hosts, each with its targets (local / offsite): last
-  success, next due, current run and live log tail (server-sent events),
-  plus "run now". Active mounts with their countdown.
+- **Dashboard:** a one-line summary (how many targets are healthy, newest
+  and oldest last success), then hosts, each with its targets (local /
+  offsite): a health dot (ok; late = the schedule fired twice since the
+  last success, or never backed up; failed = the last attempt failed), last
+  success, next due, archive count, last/next check, current run and live
+  updates (server-sent events), plus "run now". The target rows carry the
+  repo details, so there is no separate repo table. Active mounts with
+  their countdown. `msg status` prints LATE for a late target.
 - **Runs:** history and full logs; "Delete" on runs that may be deleted.
 - **Archives:** repo → archive list (time, size, file count), from SQLite.
 - **Mount:** "Mount on <host>" per (host, repo) and per archive; "Unmount"

@@ -20,8 +20,8 @@ use crate::config::{self, Config, Host, Repo, RepoLocation};
 use crate::db::{Db, TargetState};
 use crate::hostkeys;
 use crate::ipc::{
-    Event, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunKind, RunStatus, Status,
-    TargetStatus,
+    Event, Health, HostStatus, Reply, RepoStatus, Request, Response, RunInfo, RunKind, RunStatus,
+    Status, TargetStatus,
 };
 use crate::job::{Finished, Reason, Stop};
 use crate::locks::{Locks, RepoGuard};
@@ -866,7 +866,17 @@ fn target_status(
         .cloned()
         .unwrap_or_default();
     let schedule = h.schedule_for(repo);
+    let health = if ts.last_error.is_some()
+        && (ts.last_success.is_none() || ts.last_attempt > ts.last_success)
+    {
+        Health::Failed
+    } else if sched::target_late(schedule, now, ts.last_success) {
+        Health::Late
+    } else {
+        Health::Ok
+    };
     TargetStatus {
+        health,
         repo: repo.into(),
         vault: repo.rsplit_once('@').map_or(repo, |(_, v)| v).into(),
         due: sched::target_due(schedule, now, ts.last_success),
