@@ -155,3 +155,28 @@ fn main() -> ExitCode {
         Cmd::Msg(args) => exit(rt.block_on(cli::main(args))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn msg_help_lists_commands_by_name() {
+        let mut cli = super::Cli::command();
+        let help = cli
+            .find_subcommand_mut("msg")
+            .unwrap()
+            .render_help()
+            .to_string();
+        let names: Vec<&str> = (help.lines())
+            .skip_while(|l| !l.starts_with("Commands:"))
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert!(names.len() > 20, "{help}");
+        assert_eq!(names, sorted);
+    }
+}

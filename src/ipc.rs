@@ -28,15 +28,19 @@ pub enum Request {
     /// A run's log (`-f` follows a running one).
     #[command(skip)]
     Log { run: String },
-    /// Delete finished runs and their logs. The newest run, and the newest
-    /// successful one, of each kind per host and repo are kept.
+    /// Delete finished runs and their logs.
+    ///
+    /// The newest run, and the newest successful one, of each kind per host
+    /// and repo are kept.
     DeleteRuns {
         #[arg(required = true)]
         runs: Vec<String>,
     },
     /// Start a backup session now, for all of the host's vaults or one.
     Run { host: String, vault: Option<String> },
-    /// Cancel a running job (a backup cancels the rest of its session), with full teardown.
+    /// Cancel a running job, with full teardown.
+    ///
+    /// Cancelling a backup cancels the rest of its session.
     Cancel { run: String },
     /// A repo's archives, from the index.
     Archives {
@@ -46,7 +50,9 @@ pub enum Request {
     },
     /// Mounts on clients, and their time left.
     Mounts,
-    /// Mount a repo (or one archive) on the client; prints the client path.
+    /// Mount a repo (or one archive) on the client.
+    ///
+    /// Prints the client path.
     Mount {
         host: String,
         /// The vault (default: the host's first).
@@ -66,7 +72,9 @@ pub enum Request {
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Add time to a mount (default: the host's mount_max from now).
+    /// Add time to a mount.
+    ///
+    /// By default, the mount then ends the host's mount_max from now.
     Extend {
         host: String,
         /// The vault (default: the host's first).
@@ -76,8 +84,10 @@ pub enum Request {
         #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
     },
-    /// Restore an archive (or some paths of it) onto the client, into a new
-    /// directory (default `<home>/borg-cube-restore/<vault>-<time>`).
+    /// Restore an archive (or some paths of it) onto the client.
+    ///
+    /// It goes into a new directory, by default
+    /// `<home>/borg-cube-restore/<vault>-<time>`.
     Restore {
         host: String,
         /// The vault (default: the host's first).
@@ -91,16 +101,17 @@ pub enum Request {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Create a repo, or adopt one that's already there (server side; local,
-    /// or over SSH for a remote vault). The daemon does this for every repo
-    /// when it starts, but creates a local one only if the localhost vault's
-    /// directory isn't empty.
+    /// Create a repo, or adopt one that's already there.
+    ///
+    /// Runs server side: locally, or over SSH for a remote vault. The daemon
+    /// does this for every repo when it starts, but creates a local one only
+    /// if the localhost vault's directory isn't empty.
     Init {
         host: String,
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// Prune the host's archives in a repo by the vault's retention, then compact.
+    /// Prune a repo by the vault's retention, then compact.
     Prune {
         host: String,
         /// The vault (default: the host's first).
@@ -118,19 +129,24 @@ pub enum Request {
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// Rebuild the archive index from the repos (all of them, all of a
-    /// host's, or one).
+    /// Rebuild the archive index from the repos.
+    ///
+    /// From all of them, all of a host's, or one.
     Reindex {
         host: Option<String>,
         vault: Option<String>,
     },
-    /// Clear a tamper freeze, after a human has looked; the index then follows the repo.
+    /// Clear a tamper freeze, after a human has looked.
+    ///
+    /// The index then follows the repo as it is.
     Unfreeze {
         host: String,
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// `borg break-lock`; refused while borg-cube itself is using the repo.
+    /// Clear a stale lock on a repo (`borg break-lock`).
+    ///
+    /// Refused while borg-cube itself is using the repo.
     BreakLock {
         host: String,
         /// The vault (default: the host's first).
@@ -138,10 +154,13 @@ pub enum Request {
     },
     /// Reprint the passkey setup URL (setup mode only).
     SetupUrl,
-    /// Forget every web passkey and log everyone out, then print a new
-    /// setup URL. For when the passkeys are lost.
+    /// Forget every web passkey and print a new setup URL.
+    ///
+    /// Logs everyone out. For when the passkeys are lost.
     ResetPasskeys,
-    /// Liveness probe for the container healthcheck; exit 0 or 1.
+    /// Liveness probe for the container healthcheck.
+    ///
+    /// Exits 0 when the daemon is healthy, 1 when not.
     Health,
     /// The daemon's version and build.
     Version,

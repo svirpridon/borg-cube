@@ -18,6 +18,9 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_NOT_RUNNING: i32 = 3;
 
 #[derive(Args, Debug)]
+// Commands sorted by name in --help: the variants follow the protocol's
+// order (`Request` in ipc.rs), which means nothing to a reader.
+#[command(next_display_order = None)]
 pub struct MsgArgs {
     /// Print the daemon's replies as JSON.
     #[arg(long, global = true)]
