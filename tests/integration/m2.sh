@@ -163,6 +163,28 @@ for v in localhost offsite; do
   check "$v: it ran check --verify-data" sh -c "podman exec bc-server borg-cube msg log $vid | grep -q 'borg check --verify-data'"
   check "$v: status shows the verify passed" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"laptop@$v\"[^}]*\"last_verify_ok\":true'"
 done
+
+step "repair a damaged local repo"
+ids_before=$(json archives laptop localhost | grep -o '"id":"[0-9a-f]*"' | sort)
+# flip one bit in the middle of the biggest segment: its CRC no longer matches
+x bc-server python3 -c '
+import glob, os
+f = max(glob.glob("/srv/borg/laptop/data/*/*"), key=os.path.getsize)
+n = os.path.getsize(f) // 2
+with open(f, "r+b") as h:
+    h.seek(n); b = h.read(1); h.seek(n); h.write(bytes([b[0] ^ 1]))
+'
+if msg check laptop localhost --wait >/dev/null 2>&1; then bad "check passed a damaged repo"; else ok "check finds the damage"; fi
+check "the failed check suggests a repair" sh -c "podman exec bc-server borg-cube msg log \$(podman exec bc-server borg-cube msg runs --repo laptop@localhost -n 1 --json | grep -o '\"id\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4) | grep -q 'msg repair laptop localhost --yes'"
+check "repair without --yes is refused" sh -c "podman exec bc-server borg-cube msg repair laptop localhost 2>&1 | grep -q 'can lose data'"
+check "repair --yes" sh -c 'podman exec bc-server borg-cube msg repair laptop localhost --yes --wait >/dev/null'
+st=$(status)
+check "the repair's check passed" grep -q '"name":"laptop@localhost"[^}]*"last_check_ok":true' <<<"$st"
+if grep -q '"name":"laptop@localhost"[^{}]*"frozen":{' <<<"$st"; then bad "the repair froze the repo"; else ok "not frozen by the repair"; fi
+check "index matches the repo after repair" index_matches laptop@localhost
+ids_after=$(json archives laptop localhost | grep -o '"id":"[0-9a-f]*"' | sort)
+if [[ $ids_before != "$ids_after" ]]; then ok "the index took the repaired archives' new ids"; else ok "no archive needed rewriting"; fi
+check "a check after the repair passes" sh -c 'podman exec bc-server borg-cube msg check laptop localhost --wait >/dev/null'
 check "reindex all" sh -c 'podman exec bc-server borg-cube msg reindex --wait >/dev/null'
 check "reindex filled in hostnames" grep -q '"hostname":"client"' <<<"$(json archives laptop offsite)"
 for r in laptop@localhost laptop@offsite; do check "$r: index matches the repo after reindex" index_matches $r; done

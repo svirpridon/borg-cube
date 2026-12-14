@@ -192,6 +192,19 @@ pub fn check_args() -> Vec<String> {
     a
 }
 
+/// `check --repair`, optionally with `--verify-data` (without it, repair
+/// can't see a chunk whose segment CRC is fine but whose data is not).
+/// Only `msg repair --yes` runs it; `server_env` answers borg's prompt.
+pub fn repair_args(verify_data: bool) -> Vec<String> {
+    let mut a = argv!["check", "--repair"];
+    if verify_data {
+        a.push("--verify-data".into());
+    }
+    a.push("--log-json".into());
+    a.extend(lock_wait());
+    a
+}
+
 /// A check that also decrypts and authenticates every data chunk. Plain
 /// `check` only tests the segment CRCs, which the repo side computes over
 /// whatever bytes it was handed, so it can't see a chunk damaged before
@@ -267,9 +280,11 @@ pub fn serve_argv(repo: &Repo) -> Vec<String> {
     }
 }
 
-/// Environment for a server-side borg against `repo`. The passphrase is
-/// only ever in this environment, never in argv.
-pub fn server_env(repo: &Repo, passphrase: &str) -> Vec<(String, String)> {
+/// Environment for a server-side borg running `args` against `repo`. The
+/// passphrase is only ever in this environment, never in argv. Borg's
+/// "are you sure" for `check --repair` is answered yes only for a repair.
+pub fn server_env(repo: &Repo, passphrase: &str, args: &[String]) -> Vec<(String, String)> {
+    let repair = args.iter().any(|a| a == "--repair");
     let mut env: Vec<(String, String)> = vec![
         ("BORG_REPO".into(), server_repo_url(repo)),
         (PASSPHRASE_ENV.into(), passphrase.into()),
@@ -281,6 +296,11 @@ pub fn server_env(repo: &Repo, passphrase: &str) -> Vec<(String, String)> {
         ),
     ];
     for (k, v) in NON_INTERACTIVE_ENV {
+        let v = if repair && *k == "BORG_CHECK_I_KNOW_WHAT_I_AM_DOING" {
+            "YES"
+        } else {
+            v
+        };
         env.push((k.to_string(), v.to_string()));
     }
     if let RepoLocation::Remote(r) = &repo.location {
@@ -470,7 +490,7 @@ sources = ["/home"]
     #[test]
     fn server_env_for_remote() {
         let c = cfg();
-        let env = server_env(&c.repos["laptop@off"], "pw");
+        let env = server_env(&c.repos["laptop@off"], "pw", &check_args());
         let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         assert_eq!(get("BORG_PASSPHRASE").as_deref(), Some("pw"));
         assert_eq!(get("BORG_REMOTE_PATH").as_deref(), Some("borg14"));
@@ -479,8 +499,40 @@ sources = ["/home"]
         assert!(rsh.contains("HostKeyAlias=borg-cube.vault.off"), "{rsh}");
         assert!(!rsh.contains("-p 22"), "borg adds the port itself: {rsh}");
         // local repos need no ssh
-        let env = server_env(&c.repos["laptop@localhost"], "pw");
+        let env = server_env(&c.repos["laptop@localhost"], "pw", &check_args());
         assert!(!env.iter().any(|(k, _)| k == "BORG_RSH"));
+    }
+
+    #[test]
+    fn only_a_repair_says_yes_to_borg() {
+        let c = cfg();
+        let r = &c.repos["laptop@localhost"];
+        let ack = |args: &[String]| {
+            let env = server_env(r, "pw", args);
+            let v: Vec<_> = (env.iter())
+                .filter(|(k, _)| k == "BORG_CHECK_I_KNOW_WHAT_I_AM_DOING")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(v.len(), 1, "set exactly once");
+            v[0].to_string()
+        };
+        for args in [
+            check_args(),
+            verify_args(),
+            prune_args("laptop", &r.retention),
+        ] {
+            assert_eq!(ack(&args), "NO", "{args:?}");
+        }
+        assert_eq!(ack(&repair_args(false)), "YES");
+        assert_eq!(ack(&repair_args(true)), "YES");
+        assert!(
+            repair_args(true)
+                .join(" ")
+                .starts_with("check --repair --verify-data")
+        );
+        assert!(!repair_args(false).contains(&"--verify-data".to_string()));
+        // the client's environment never says yes
+        assert!(NON_INTERACTIVE_ENV.iter().all(|(_, v)| *v != "YES"));
     }
 
     #[test]

@@ -189,7 +189,7 @@ borg-cube msg event-stream                   # everything as it happens
 
 A repo is a host's backups in one vault; its id is `<host>@<vault>`.
 Commands take the host and, optionally, the vault (positional for
-`run`, `archives`, `init`, `prune`, `compact`, `check`, `verify`, `unfreeze`,
+`run`, `archives`, `init`, `prune`, `compact`, `check`, `verify`, `repair`, `unfreeze`,
 `break-lock`; `--vault` for `mount`, `unmount`, `extend`, `restore`).
 Without one they use the host's first vault (`run`: all of them).
 
@@ -209,6 +209,16 @@ a client deleted it through its tunnel. Prune, compact, check and verify stop fo
 that repo. With append-only repos (the default) the deletion can be rolled
 back: see borg's documentation on append-only mode. Then
 `borg-cube msg unfreeze <host> <vault>` accepts the repo as it is.
+
+**A damaged repo** (a check or verify failed): find the cause first —
+`memtest86+`, `smartctl`, `dmesg` — because a repair on faulty hardware
+makes things worse. Then `borg-cube msg repair <host> <vault> --yes`
+(add `--verify-data` if a verify failed) runs `borg check --repair`, updates
+the archive index (repaired archives get new ids, which doesn't freeze the
+repo when borg-cube did it), and checks the result. Files whose data was
+lost are patched with zeros; if they still exist on the host, the next
+backup stores them again and a second repair puts them back into the old
+archives. It's a CLI command only, not in the web UI.
 
 **A stale lock** on a remote repo (after a crash) makes jobs fail with a
 lock timeout; `borg-cube msg break-lock <host> <vault>` clears it. Local repos'

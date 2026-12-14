@@ -575,7 +575,7 @@ archives(repo, borg_id, name, start, end, hostname, nfiles,
          original_size, compressed_size, deduplicated_size,
          PRIMARY KEY(repo, borg_id))
 runs(id PRIMARY KEY, host, repo, kind, started, ended, status, exit_code, error, stats_json)
-     -- kind: create | mount | restore | init | prune | compact | check | verify | reindex | unfreeze | break-lock
+     -- kind: create | mount | restore | init | prune | compact | check | verify | repair | reindex | unfreeze | break-lock
      -- logs are files: /var/lib/borg-cube/logs/<id>.log
 target_state(host, repo, last_attempt, last_success, last_error,
              PRIMARY KEY(host, repo))
@@ -709,6 +709,7 @@ them all.
 | `extend <host> [--vault V] [--for 1h]` | add time to a mount |
 | `init <host> [<vault>]` | create the repo, or adopt it if it's there; unlike the automatic init, creates a local repo even in an empty local vault |
 | `prune`, `compact`, `check`, `verify` `<host> [<vault>]` | maintenance now (`verify` = `check --verify-data`) |
+| `repair <host> [<vault>] --yes [--verify-data]` | `borg check --repair`, then reindex and check (decision 55); not in the UI |
 | `reindex [<host>] [<vault>]` | rebuild archive rows from the repos (all, a host's, or one) |
 | `unfreeze <host> [<vault>]` | clear a tamper freeze, after a human has looked |
 | `break-lock <host> [<vault>]` | `borg break-lock`; refused while borg-cube itself holds the repo |
@@ -946,7 +947,7 @@ src/
   mount.rs           client mount jobs: start, extend, unmount, timeout
   job.rs             what every job shares: stop (cancel/shutdown), result
   restore.rs         restore to the client: `extract` through the tunnel
-  maint.rs           prune / compact / check / verify, local or remote
+  maint.rs           prune / compact / check / verify / repair, local or remote
   locks.rs           per-repo async mutex
   index.rs           archive list → SQLite, reconcile
   db.rs              schema, migrations, queries
@@ -1419,5 +1420,19 @@ Made 2026-11-30, after a review for complexity:
     like any newly configured schedule. Schema migration 2 adds
     `last_verify` / `last_verify_ok` (the schema is past its first
     release, so decision 46 no longer applies).
+55. `msg repair <host> [<vault>] --yes [--verify-data]` runs `borg check
+    --repair` (2026-12-14). CLI only, never automatic, never on a failed
+    check by itself: in 2026-12 a repair on bad RAM damaged more data, so
+    a person must find the cause first, and the refusal and the failed
+    check's log both say so. Without `--yes` the daemon refuses; after a
+    failed verify it also refuses without `--verify-data`, since a plain
+    repair can't see that damage. Borg's confirmation variable is `YES`
+    only for an argv containing `--repair` (`borg::server_env`). Order:
+    the tamper check (a client's deletion freezes the repo before ids
+    change), the repair, the index update without the tamper check
+    (borg-cube rewrote those archives itself, so their new ids don't
+    freeze it), then a check, or a verify with `--verify-data`. Not
+    built: an automatic second repair after the next backup to heal
+    zeroed chunks, and retiring a repo for a fresh one; both stay manual.
 
 Still open: none.

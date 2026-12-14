@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use crate::borg;
 use crate::config::{Config, Repo, RepoLocation};
 use crate::daemon::{Daemon, NO_RUN, now};
+use crate::db::RepoState;
 use crate::index;
 use crate::ipc::{RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, STOP_GRACE, Stop};
@@ -36,6 +37,10 @@ pub enum Op {
     Check,
     /// `check --verify-data`.
     Verify,
+    /// `check --repair`, then a check (or verify).
+    Repair {
+        verify_data: bool,
+    },
     Reindex,
     Unfreeze,
     BreakLock,
@@ -49,6 +54,7 @@ impl Op {
             Op::Compact => RunKind::Compact,
             Op::Check => RunKind::Check,
             Op::Verify => RunKind::Verify,
+            Op::Repair { .. } => RunKind::Repair,
             Op::Reindex => RunKind::Reindex,
             Op::Unfreeze => RunKind::Unfreeze,
             Op::BreakLock => RunKind::BreakLock,
@@ -92,7 +98,7 @@ pub async fn server_borg(
     run: &str,
     stop: &mut Stop,
 ) -> Result<BorgRun, JobError> {
-    let env = borg::server_env(repo, &secrets::passphrase(&repo.host)?);
+    let env = borg::server_env(repo, &secrets::passphrase(&repo.host)?, &args);
     // The command line holds no secret (the passphrase is in the env).
     d.log(
         run,
@@ -205,6 +211,7 @@ async fn op_steps(
         Op::Compact => compact(d, repo, run, stop).await?,
         Op::Check => check(d, repo, false, run, stop).await?,
         Op::Verify => check(d, repo, true, run, stop).await?,
+        Op::Repair { verify_data } => repair(d, repo, verify_data, run, stop).await?,
         Op::Reindex => reindex(d, repo, run, stop).await?,
         Op::Unfreeze => {
             reconcile(d, repo, None, run, stop).await?;
@@ -414,9 +421,69 @@ async fn check(
         warn!("{e}");
     }
     if !ok {
+        d.log(
+            run,
+            format!(
+                "if the repo is damaged, find the cause before repairing (memtest, smartctl, \
+                 dmesg): a repair on faulty hardware makes it worse. Then: \
+                 `borg-cube msg repair {} {} --yes{}`",
+                repo.host,
+                repo.vault,
+                if verify { " --verify-data" } else { "" }
+            ),
+        );
         return Err(r.error(what).into());
     }
     Ok(())
+}
+
+/// Why `msg repair` won't start, if it won't.
+pub fn repair_refusal(repo: &Repo, yes: bool, verify_data: bool, st: &RepoState) -> Option<String> {
+    let again = format!(
+        "borg-cube msg repair {} {} --yes --verify-data",
+        repo.host, repo.vault
+    );
+    if !yes {
+        return Some(format!(
+            "a repair rewrites the repo and can lose data. If a check found damage, find the \
+             cause first (memtest, smartctl, dmesg): repairing on faulty hardware makes it \
+             worse. Then run `{}`",
+            if verify_data || st.last_verify_ok == Some(false) {
+                again
+            } else {
+                again.replace(" --verify-data", "")
+            }
+        ));
+    }
+    if !verify_data && st.last_verify_ok == Some(false) {
+        return Some(format!(
+            "the last verify of {} failed, and a repair without --verify-data can't find \
+             what it found: run `{again}`",
+            repo.name
+        ));
+    }
+    None
+}
+
+/// `check --repair` after the tamper check, then bring the index up to
+/// date (repaired archives get new ids) and check the result.
+async fn repair(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    verify_data: bool,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<(), JobError> {
+    // Anything a client deleted must freeze the repo before the repair
+    // changes archive ids, or it would vanish into the reindex below.
+    before_deleting(d, repo, "repair", run, stop).await?;
+    server_borg(d, repo, borg::repair_args(verify_data), run, stop)
+        .await?
+        .require("repair")?;
+    // borg-cube rewrote these archives itself: no tamper check.
+    reconcile(d, repo, None, run, stop).await?;
+    d.log(run, "repair done; checking the result");
+    check(d, repo, verify_data, run, stop).await
 }
 
 async fn reindex(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
@@ -484,6 +551,42 @@ fn has_lock(repo: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_needs_yes_and_verify_data_after_a_failed_verify() {
+        let c = crate::config::parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[vault.localhost]
+path = "/srv/borg"
+[backup.h]
+vaults   = ["localhost"]
+user     = "me"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources  = ["/home"]
+"#,
+        )
+        .unwrap();
+        let r = &c.repos["h@localhost"];
+        let fine = RepoState::default();
+        let bad_verify = RepoState {
+            last_verify_ok: Some(false),
+            ..Default::default()
+        };
+        let e = repair_refusal(r, false, false, &fine).unwrap();
+        assert!(e.contains("can lose data"), "{e}");
+        assert!(
+            e.ends_with("`borg-cube msg repair h localhost --yes`"),
+            "{e}"
+        );
+        let e = repair_refusal(r, false, false, &bad_verify).unwrap();
+        assert!(e.contains("--yes --verify-data"), "{e}");
+        let e = repair_refusal(r, true, false, &bad_verify).unwrap();
+        assert!(e.contains("last verify of h@localhost failed"), "{e}");
+        assert_eq!(repair_refusal(r, true, false, &fine), None);
+        assert_eq!(repair_refusal(r, true, true, &bad_verify), None);
+    }
 
     #[test]
     fn an_empty_volume_is_not_trusted() {

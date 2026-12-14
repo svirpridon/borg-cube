@@ -585,6 +585,19 @@ impl Daemon {
             Request::Compact { host, vault } => self.target_op(&host, vault, Op::Compact),
             Request::Check { host, vault } => self.target_op(&host, vault, Op::Check),
             Request::Verify { host, vault } => self.target_op(&host, vault, Op::Verify),
+            Request::Repair {
+                host,
+                vault,
+                verify_data,
+                yes,
+            } => {
+                let (_, r) = self.target(&host, vault.as_deref())?;
+                let st = self.db.repo_state(&r.name)?;
+                if let Some(e) = maint::repair_refusal(&r, yes, verify_data, &st) {
+                    return Err(e);
+                }
+                self.repo_op(&r.name, Op::Repair { verify_data })
+            }
             Request::Reindex { host, vault } => {
                 let cfg = self.config();
                 let repos: Vec<String> = match (host, vault) {

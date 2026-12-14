@@ -138,6 +138,24 @@ pub enum Request {
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
+    /// Repair a damaged repo (`borg check --repair`). CLI only.
+    ///
+    /// Can lose data. If a check found damage, find the cause first (RAM,
+    /// disk): repairing on faulty hardware makes it worse. Archives that
+    /// change get new ids; borg-cube updates its index without freezing.
+    /// A check (or verify, with --verify-data) runs afterwards.
+    Repair {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+        /// Also decrypt every chunk, so damaged data is found and replaced
+        /// (needed when a verify failed).
+        #[arg(long)]
+        verify_data: bool,
+        /// Yes, repair it.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Rebuild the archive index from the repos.
     ///
     /// From all of them, all of a host's, or one.
@@ -332,6 +350,7 @@ pub enum RunKind {
     Compact,
     Check,
     Verify,
+    Repair,
     Reindex,
     Unfreeze,
     BreakLock,
