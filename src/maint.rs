@@ -34,6 +34,8 @@ pub enum Op {
     Prune,
     Compact,
     Check,
+    /// `check --verify-data`.
+    Verify,
     Reindex,
     Unfreeze,
     BreakLock,
@@ -46,6 +48,7 @@ impl Op {
             Op::Prune => RunKind::Prune,
             Op::Compact => RunKind::Compact,
             Op::Check => RunKind::Check,
+            Op::Verify => RunKind::Verify,
             Op::Reindex => RunKind::Reindex,
             Op::Unfreeze => RunKind::Unfreeze,
             Op::BreakLock => RunKind::BreakLock,
@@ -200,7 +203,8 @@ async fn op_steps(
         Op::Init | Op::AutoInit => init(d, repo, op == Op::AutoInit, run, stop).await?,
         Op::Prune => return prune(d, repo, run, stop).await,
         Op::Compact => compact(d, repo, run, stop).await?,
-        Op::Check => check(d, repo, run, stop).await?,
+        Op::Check => check(d, repo, false, run, stop).await?,
+        Op::Verify => check(d, repo, true, run, stop).await?,
         Op::Reindex => reindex(d, repo, run, stop).await?,
         Op::Unfreeze => {
             reconcile(d, repo, None, run, stop).await?;
@@ -378,16 +382,39 @@ async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Re
     Ok(())
 }
 
-async fn check(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
-    refuse_if_frozen(d, repo, "check")?;
-    let r = server_borg(d, repo, borg::check_args(), run, stop).await?;
+/// `borg check`, or with `verify` also `--verify-data`.
+async fn check(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    verify: bool,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<(), JobError> {
+    let what = if verify { "verify" } else { "check" };
+    refuse_if_frozen(d, repo, what)?;
+    let args = if verify {
+        d.log(
+            run,
+            "decrypting every chunk in the repo (this can take hours)",
+        );
+        borg::verify_args()
+    } else {
+        borg::check_args()
+    };
+    let r = server_borg(d, repo, args, run, stop).await?;
     // A warning from check is not a pass.
     let ok = r.code == Some(0);
-    if let Err(e) = d.db.record_check(&repo.name, now(), ok) {
+    let at = now();
+    let recorded = if verify {
+        d.db.record_verify(&repo.name, at, ok)
+    } else {
+        d.db.record_check(&repo.name, at, ok)
+    };
+    if let Err(e) = recorded {
         warn!("{e}");
     }
     if !ok {
-        return Err(r.error("check").into());
+        return Err(r.error(what).into());
     }
     Ok(())
 }

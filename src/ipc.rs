@@ -123,8 +123,17 @@ pub enum Request {
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// Verify a repo (`borg check`).
+    /// Check a repo's consistency (`borg check`).
     Check {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
+    /// Check a repo and decrypt every chunk (`borg check --verify-data`).
+    ///
+    /// Slow: reads the whole repo (over the WAN for a remote vault). It
+    /// finds data damaged before it was written, which `check` can't.
+    Verify {
         host: String,
         /// The vault (default: the host's first).
         vault: Option<String>,
@@ -273,6 +282,9 @@ pub struct RepoStatus {
     pub last_check: Option<u64>,
     pub last_check_ok: Option<bool>,
     pub next_check: Option<u64>,
+    pub last_verify: Option<u64>,
+    pub last_verify_ok: Option<bool>,
+    pub next_verify: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +331,7 @@ pub enum RunKind {
     Prune,
     Compact,
     Check,
+    Verify,
     Reindex,
     Unfreeze,
     BreakLock,

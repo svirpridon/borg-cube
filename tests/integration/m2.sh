@@ -6,8 +6,8 @@
 # Checks PLAN.md "done when" for:
 #   M2  retention applied; no lock collisions under concurrent triggers;
 #       a client-side delete freezes the repo
-#   M3  one session backs up to a local and an offsite repo; prune, check
-#       and the tamper check work on the remote repo; a failing offsite
+#   M3  one session backs up to a local and an offsite repo; prune, check,
+#       verify and the tamper check work on the remote repo; a failing offsite
 #       target doesn't affect the local one
 #   M4  the archive rows match the repo after create and prune
 #   M5  a due host is backed up as soon as it answers, without `msg run`
@@ -153,9 +153,16 @@ check "both succeeded" sh -c "test \"\$(podman exec bc-server borg-cube msg runs
 check "break-lock works when idle" sh -c 'podman exec bc-server borg-cube msg break-lock slow --wait >/dev/null'
 clean_both_ends "after locks"
 
-step "remote repo: check and reindex"
+step "check, verify and reindex"
 check "check laptop offsite" sh -c 'podman exec bc-server borg-cube msg check laptop offsite --wait >/dev/null'
 check "status shows the check passed" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"laptop@offsite\"[^}]*\"last_check_ok\":true'"
+for v in localhost offsite; do
+  vid=$(json verify laptop $v | run_ids)
+  check "verify laptop $v ($vid)" wait_idle 120
+  check "$v: the verify succeeded" sh -c "podman exec bc-server borg-cube msg runs -n 3 --json | grep -q '\"id\":\"$vid\",[^}]*\"kind\":\"verify\"[^}]*\"status\":\"Succeeded\"'"
+  check "$v: it ran check --verify-data" sh -c "podman exec bc-server borg-cube msg log $vid | grep -q 'borg check --verify-data'"
+  check "$v: status shows the verify passed" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"laptop@$v\"[^}]*\"last_verify_ok\":true'"
+done
 check "reindex all" sh -c 'podman exec bc-server borg-cube msg reindex --wait >/dev/null'
 check "reindex filled in hostnames" grep -q '"hostname":"client"' <<<"$(json archives laptop offsite)"
 for r in laptop@localhost laptop@offsite; do check "$r: index matches the repo after reindex" index_matches $r; done

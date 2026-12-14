@@ -212,7 +212,8 @@ Notes:
   `borg14`, verify the name at M3). Check that its `serve` supports
   `--restrict-to-repository` and `--append-only` as expected.
 - `check` reads the whole repo over the WAN; remote repos still default to
-  weekly, like local ones. A vault can change `check_schedule`.
+  weekly, like local ones. A vault can change `check_schedule`. The same
+  goes for the monthly `verify_schedule` (decision 54).
 - Threat note: the server's SSH key can prune, so whoever owns the
   borg-cube server can destroy the offsite copy. If rsync.net allows it,
   restrict the key's entry there (e.g. `command=`/`restrict`) as far as
@@ -308,6 +309,7 @@ all three cases. Only `user` and `borg_command` differ.
 | list archives | server | `list --json` into SQLite |
 | prune / compact | server | after the client session, under the repo lock |
 | check | server | on its own schedule |
+| verify (`check --verify-data`) | server | on its own schedule, monthly by default |
 | restore to client | client | through the tunnel, `extract`, into a new dir |
 
 "Server" means the server's own borg, against the local path or over SSH to
@@ -316,7 +318,7 @@ the remote repo host.
 - **One repo per host per location** (recommended default). Several clients
   writing to one repo force borg's chunk cache to resync every run and fight
   over the lock.
-- **Per-repo mutex in the daemon:** create, mount, prune, compact, check and
+- **Per-repo mutex in the daemon:** create, mount, prune, compact, check, verify and
   archive listing of a repo never overlap. Also pass `--lock-wait` to borg as a second
   line of defence.
 - **SQLite is a cache; the repo is the truth.** After every create and prune,
@@ -405,8 +407,8 @@ A `[defaults]` table can override any of the per-backup or per-vault
 defaults below for all backups or vaults. A table's own value then replaces
 the default (it is not merged), **except `exclude`**: the top-level list
 always applies, and a host's list is added to it. Repo settings
-(`append_only`, `compression`, `retention`, `check_schedule`) are set on
-the vault and apply to every repo in it.
+(`append_only`, `compression`, `retention`, `check_schedule`,
+`verify_schedule`) are set on the vault and apply to every repo in it.
 
 | Where | Key | Default |
 |---|---|---|
@@ -425,6 +427,7 @@ the vault and apply to every repo in it.
 | vault | `compression` | `"zstd,6"` |
 | vault | `retention` | `{ hourly = 24, daily = 7, weekly = 4, monthly = 12, yearly = 5 }` |
 | vault | `check_schedule` | `"0 3 * * 0"` (weekly), local and remote |
+| vault | `verify_schedule` | `"0 3 1 * *"` (monthly), local and remote; `check --verify-data` |
 | vault (remote) | `host` | the table's key |
 | vault (remote) | `port` | `22` |
 | vault (remote) | `path` | the login's home |
@@ -517,7 +520,9 @@ hosts) against keys in the TOML. There is no trust-on-first-use.
   with `"0 9-18 * * 1-5"`, a laptop that sleeps from 17:30 is still due at
   18:00 and backs up when it wakes at 22:00. A separate "only run between"
   window is not in v1; add it if that turns out to matter.
-- `check_schedule` works the same way for each repo's `borg check`.
+- `check_schedule` works the same way for each repo's `borg check`, and
+  `verify_schedule` for `borg check --verify-data`. When both are due only
+  the verify runs; it also records a check.
 - While due: every `probe_every`, optionally send WoL and wait, then
   `ssh -o ConnectTimeout=5 ... true`. On success, run the due targets. On
   failure, stay due.
@@ -558,7 +563,8 @@ probe host names by guessing (unknown → 404).
 | `/health/backups/<host>/<vault>` | that target is ok | the worst below |
 
 From worst: `failed` (the last attempt failed), `frozen`, `check-failed`
-(the last `borg check` failed), `late` (the schedule fired twice since the
+(the last `borg check` failed, or the last verify did: a later plain check
+passing doesn't clear a failed verify), `late` (the schedule fired twice since the
 last success, or never backed up); else `ok`. A running backup doesn't
 change the answer until it ends. `<host>` is the `[backup.X]` key.
 
@@ -569,11 +575,12 @@ archives(repo, borg_id, name, start, end, hostname, nfiles,
          original_size, compressed_size, deduplicated_size,
          PRIMARY KEY(repo, borg_id))
 runs(id PRIMARY KEY, host, repo, kind, started, ended, status, exit_code, error, stats_json)
-     -- kind: create | mount | restore | init | prune | compact | check | reindex | unfreeze | break-lock
+     -- kind: create | mount | restore | init | prune | compact | check | verify | reindex | unfreeze | break-lock
      -- logs are files: /var/lib/borg-cube/logs/<id>.log
 target_state(host, repo, last_attempt, last_success, last_error,
              PRIMARY KEY(host, repo))
-repo_state(repo PRIMARY KEY, first_seen, frozen_at, frozen_reason, last_check, last_check_ok)
+repo_state(repo PRIMARY KEY, first_seen, frozen_at, frozen_reason, last_check, last_check_ok,
+           last_verify, last_verify_ok)
 passkeys(credential_id PRIMARY KEY, name, passkey, sign_count, created)
 web_sessions(id_hash PRIMARY KEY, created, last_seen)
 ```
@@ -701,7 +708,7 @@ them all.
 | `restore <host> <archive> [<path>…] [--vault V] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<vault>-<time>`) |
 | `extend <host> [--vault V] [--for 1h]` | add time to a mount |
 | `init <host> [<vault>]` | create the repo, or adopt it if it's there; unlike the automatic init, creates a local repo even in an empty local vault |
-| `prune`, `compact`, `check` `<host> [<vault>]` | maintenance now |
+| `prune`, `compact`, `check`, `verify` `<host> [<vault>]` | maintenance now (`verify` = `check --verify-data`) |
 | `reindex [<host>] [<vault>]` | rebuild archive rows from the repos (all, a host's, or one) |
 | `unfreeze <host> [<vault>]` | clear a tamper freeze, after a human has looked |
 | `break-lock <host> [<vault>]` | `borg break-lock`; refused while borg-cube itself holds the repo |
@@ -939,7 +946,7 @@ src/
   mount.rs           client mount jobs: start, extend, unmount, timeout
   job.rs             what every job shares: stop (cancel/shutdown), result
   restore.rs         restore to the client: `extract` through the tunnel
-  maint.rs           prune / compact / check, local or remote
+  maint.rs           prune / compact / check / verify, local or remote
   locks.rs           per-repo async mutex
   index.rs           archive list → SQLite, reconcile
   db.rs              schema, migrations, queries
@@ -1397,5 +1404,20 @@ Made 2026-11-30, after a review for complexity:
     ssh control sockets are named after the run (`ctl-<run>`), so long
     host names can't overflow the socket path. A repo has exactly one
     backup host, so prune works on that host's archives only.
+54. Each repo gets `borg check --verify-data` on its own `verify_schedule`
+    (per vault, default monthly `"0 3 1 * *"`, local and remote), and
+    `msg verify <host> [<vault>]` runs one now (2026-12-14). Why: bad RAM
+    on the server damaged a local repo in 2026-12. A plain `check` only
+    tests segment CRCs, which `borg serve` computes over the bytes it was
+    handed, so a chunk damaged before the write (in the server's memory,
+    in the tunnel to a remote vault, during compact) passes it; only
+    `--verify-data` authenticates every chunk. A verify records a check
+    too, and when both are due only the verify runs. A failed verify
+    counts as `check-failed` until a verify passes. It is refused on a
+    frozen repo, like check. Existing repos are verified at the first
+    tick after upgrading (they were first seen before the last fire time),
+    like any newly configured schedule. Schema migration 2 adds
+    `last_verify` / `last_verify_ok` (the schema is past its first
+    release, so decision 46 no longer applies).
 
 Still open: none.

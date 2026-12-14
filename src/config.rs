@@ -97,6 +97,10 @@ pub struct Vault {
     pub retention: Retention,
     #[serde(default = "check_schedule", deserialize_with = "de::cron")]
     pub check_schedule: String,
+    /// `borg check --verify-data`: decrypts every chunk, so it also finds
+    /// data that was damaged before borg wrote it (see PLAN.md decision 54).
+    #[serde(default = "verify_schedule", deserialize_with = "de::cron")]
+    pub verify_schedule: String,
 }
 
 impl Vault {
@@ -117,6 +121,7 @@ pub struct Repo {
     pub compression: String,
     pub retention: Retention,
     pub check_schedule: String,
+    pub verify_schedule: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +281,9 @@ fn schedule() -> String {
 fn check_schedule() -> String {
     "0 3 * * 0".into()
 }
+fn verify_schedule() -> String {
+    "0 3 1 * *".into()
+}
 fn probe_every() -> Duration {
     Duration::from_secs(15 * 60)
 }
@@ -343,7 +351,13 @@ const HOST_DEFAULTS: &[&str] = &[
     "pre_hook",
     "post_hook",
 ];
-const REPO_DEFAULTS: &[&str] = &["append_only", "compression", "retention", "check_schedule"];
+const REPO_DEFAULTS: &[&str] = &[
+    "append_only",
+    "compression",
+    "retention",
+    "check_schedule",
+    "verify_schedule",
+];
 
 /// Copy each `[defaults]` key into every backup or vault table that doesn't
 /// set it (a table value replaces the default as a whole). Returns the
@@ -429,6 +443,7 @@ impl Config {
                     compression: v.compression.clone(),
                     retention: v.retention,
                     check_schedule: v.check_schedule.clone(),
+                    verify_schedule: v.verify_schedule.clone(),
                 };
                 self.repos.insert(r.name.clone(), r);
             }
@@ -872,6 +887,7 @@ exclude  = ["/home/*/Downloads"]
         assert!(r.append_only);
         assert_eq!(r.compression, "zstd,6");
         assert_eq!(r.check_schedule, "0 3 * * 0");
+        assert_eq!(r.verify_schedule, "0 3 1 * *");
         assert_eq!(r.retention, Retention::default());
         assert_eq!(r.serve_path(), "/srv/borg/laptop.lan");
         assert!(matches!(&r.location, RepoLocation::Local { .. }));
@@ -893,6 +909,7 @@ exclude  = ["/home/*/Downloads"]
             off.check_schedule, "0 3 * * 0",
             "remote vaults also check weekly"
         );
+        assert_eq!(off.verify_schedule, "0 3 1 * *", "and verify monthly");
         assert_eq!(c.repos.len(), 2);
     }
 
@@ -1018,6 +1035,27 @@ exclude  = ["/home/*/Downloads"]
         );
         assert_eq!(c.hosts["laptop.lan"].borg_command, vec!["nice", "borg"]);
         assert_eq!(c.hosts["laptop.lan"].schedule, "0 */6 * * *");
+    }
+
+    #[test]
+    fn verify_schedule_from_defaults_and_vault() {
+        let text = minimal()
+            .replace("[web]", "[defaults]\nverify_schedule = \"manual\"\n\n[web]")
+            .replace(
+                "borg_path = \"borg14\"",
+                "borg_path = \"borg14\"\nverify_schedule = \"0 4 15 * *\"",
+            );
+        let c = parse(&text).unwrap();
+        assert_eq!(c.repos["laptop.lan@localhost"].verify_schedule, "manual");
+        assert_eq!(
+            c.repos["laptop.lan@zh1234.rsync.net"].verify_schedule,
+            "0 4 15 * *"
+        );
+        let e = errors(&minimal().replace(
+            "[vault.localhost]\n",
+            "[vault.localhost]\nverify_schedule = \"monthly\"\n",
+        ));
+        assert!(e[0].contains("verify_schedule"), "{e:?}");
     }
 
     #[test]

@@ -39,6 +39,12 @@ only through its environment. Afterwards it tears everything down on both
 machines, checks the repo for vanished archives, then prunes and compacts
 by the vault's retention.
 
+Each repo also gets a `borg check` weekly (`check_schedule`) and a
+`borg check --verify-data` monthly (`verify_schedule`), set per vault.
+The monthly one decrypts every chunk, so it reads the whole repo (over
+the WAN for an offsite vault), but it is the only check that finds data
+damaged before it was written, e.g. by bad RAM on the server.
+
 ## Install
 
 The image is `ghcr.io/svirpridon/borg-cube` (`latest` for releases, `edge`
@@ -177,12 +183,13 @@ borg-cube msg mount laptop.lan <archive>     # leave out the archive for all of 
 borg-cube msg unmount laptop.lan
 borg-cube msg restore laptop.lan <archive> /home/me/docs   # into ~/borg-cube-restore/…
 borg-cube msg check laptop.lan zh1234.rsync.net --wait
+borg-cube msg verify laptop.lan localhost    # check --verify-data: slow, reads everything
 borg-cube msg event-stream                   # everything as it happens
 ```
 
 A repo is a host's backups in one vault; its id is `<host>@<vault>`.
 Commands take the host and, optionally, the vault (positional for
-`run`, `archives`, `init`, `prune`, `compact`, `check`, `unfreeze`,
+`run`, `archives`, `init`, `prune`, `compact`, `check`, `verify`, `unfreeze`,
 `break-lock`; `--vault` for `mount`, `unmount`, `extend`, `restore`).
 Without one they use the host's first vault (`run`: all of them).
 
@@ -198,7 +205,7 @@ doesn't get a fresh empty repo; `msg init <host> localhost` creates one
 regardless.
 
 **A frozen repo** means an archive vanished without borg-cube pruning it —
-a client deleted it through its tunnel. Prune, compact and check stop for
+a client deleted it through its tunnel. Prune, compact, check and verify stop for
 that repo. With append-only repos (the default) the deletion can be rolled
 back: see borg's documentation on append-only mode. Then
 `borg-cube msg unfreeze <host> <vault>` accepts the repo as it is.

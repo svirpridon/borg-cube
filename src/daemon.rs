@@ -222,6 +222,9 @@ impl Daemon {
                     last_check: rs.last_check,
                     last_check_ok: rs.last_check_ok,
                     next_check: sched::next_fire(&r.check_schedule, now),
+                    last_verify: rs.last_verify,
+                    last_verify_ok: rs.last_verify_ok,
+                    next_verify: sched::next_fire(&r.verify_schedule, now),
                 }
             })
             .collect();
@@ -581,6 +584,7 @@ impl Daemon {
             Request::Prune { host, vault } => self.target_op(&host, vault, Op::Prune),
             Request::Compact { host, vault } => self.target_op(&host, vault, Op::Compact),
             Request::Check { host, vault } => self.target_op(&host, vault, Op::Check),
+            Request::Verify { host, vault } => self.target_op(&host, vault, Op::Verify),
             Request::Reindex { host, vault } => {
                 let cfg = self.config();
                 let repos: Vec<String> = match (host, vault) {

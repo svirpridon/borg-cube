@@ -192,6 +192,16 @@ pub fn check_args() -> Vec<String> {
     a
 }
 
+/// A check that also decrypts and authenticates every data chunk. Plain
+/// `check` only tests the segment CRCs, which the repo side computes over
+/// whatever bytes it was handed, so it can't see a chunk damaged before
+/// the write (in the server's memory, in the tunnel, during compact).
+pub fn verify_args() -> Vec<String> {
+    let mut a = argv!["check", "--verify-data", "--log-json"];
+    a.extend(lock_wait());
+    a
+}
+
 /// Cheap archive list: ids, names, times.
 pub fn list_args() -> Vec<String> {
     let mut a = argv!["list", "--json", "--log-json"];
@@ -614,6 +624,19 @@ sources = ["/home"]
         assert!(a.contains("--keep-hourly 24 --keep-daily 7 --keep-monthly 12 --keep-yearly 5"));
         assert!(!a.contains("weekly"));
         assert!(a.contains("--lock-wait 120"));
+    }
+
+    #[test]
+    fn check_and_verify() {
+        let c = check_args().join(" ");
+        let v = verify_args().join(" ");
+        assert!(
+            !c.contains("--verify-data") && !c.contains("--repair"),
+            "{c}"
+        );
+        assert!(v.starts_with("check --verify-data"), "{v}");
+        assert!(!v.contains("--repair"), "{v}");
+        assert!(c.contains("--lock-wait 120") && v.contains("--lock-wait 120"));
     }
 
     #[test]

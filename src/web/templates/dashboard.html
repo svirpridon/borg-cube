@@ -55,7 +55,7 @@
       </td>
       <td>{% if r %}{{ r.archives }}{% endif %}</td>
       <td>{% if r %}
-        {% if r.last_check %}<span class="st {{ 'ok' if r.last_check_ok else 'bad' }}" title="{{ r.last_check|time }}">{{ "ok" if r.last_check_ok else "failed" }}</span> <span class="small">{{ r.last_check|ago|short }} ago</span>{% else %}<span class="muted">never</span>{% endif %}
+        {% if r.last_verify_ok == false %}<span class="st bad" title="{{ r.last_verify|time }}">verify failed</span> <span class="small">{{ r.last_verify|ago|short }} ago</span>{% elif r.last_check %}<span class="st {{ 'ok' if r.last_check_ok else 'bad' }}" title="{{ r.last_check|time }}">{{ "ok" if r.last_check_ok else "failed" }}</span> <span class="small">{{ r.last_check|ago|short }} ago</span>{% else %}<span class="muted">never</span>{% endif %}
         {% if r.next_check %}<div class="muted small" title="{{ r.next_check|time }}">next in {{ r.next_check|until|short }}</div>{% endif %}
       {% endif %}</td>
       <td class="actions">{{ m.btn("mount", "Mount", back, host=h.name, repo=t.repo, cls="secondary", title="Mount " ~ t.vault ~ " on " ~ h.name) }}</td>

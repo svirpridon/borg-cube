@@ -262,6 +262,9 @@ mod tests {
                 last_check: None,
                 last_check_ok: None,
                 next_check: Some(now() + 3 * 86400),
+                last_verify: None,
+                last_verify_ok: None,
+                next_verify: None,
             })
             .collect();
         Status {

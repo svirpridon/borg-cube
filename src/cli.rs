@@ -411,13 +411,18 @@ fn print_status(s: &Status) {
                 (Some(t), _) => format!("CHECK FAILED {} ago", ago(t)),
                 (None, _) => "never checked".into(),
             };
+            let verify = match (r.last_verify, r.last_verify_ok) {
+                (Some(t), Some(true)) => format!("verified ok {} ago", ago(t)),
+                (Some(t), _) => format!("VERIFY FAILED {} ago", ago(t)),
+                (None, _) => "never verified".into(),
+            };
             let busy = r
                 .busy
                 .as_ref()
                 .map(|b| format!("  busy: {b}"))
                 .unwrap_or_default();
             println!(
-                "  {:<32} {:<40} {:>5} archives  {check}{}{busy}",
+                "  {:<32} {:<40} {:>5} archives  {check}, {verify}{}{busy}",
                 r.name,
                 r.location,
                 r.archives,

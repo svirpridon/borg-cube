@@ -40,7 +40,9 @@ fn verdict(t: &TargetStatus, r: Option<&RepoStatus>) -> Verdict {
         Health::Failed => Verdict::Failed,
     };
     if let Some(r) = r {
-        if r.last_check_ok == Some(false) {
+        // A failed verify stays failed until a verify passes: a later
+        // plain check can't see the damage it found.
+        if r.last_check_ok == Some(false) || r.last_verify_ok == Some(false) {
             v = v.max(Verdict::CheckFailed);
         }
         if r.frozen.is_some() {

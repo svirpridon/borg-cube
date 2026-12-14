@@ -1,7 +1,8 @@
 //! The scheduler (PLAN.md "Sleepy machines"): cron fire times make
 //! targets due; a due host is probed every `probe_every` (with an optional
 //! Wake-on-LAN first) and backed up as soon as it answers. Repo checks are
-//! due the same way on their own `check_schedule`.
+//! due the same way on their own `check_schedule`, and verifies on
+//! `verify_schedule`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,9 +13,9 @@ use chrono::{Local, TimeZone};
 use croner::Cron;
 use tracing::{debug, info, warn};
 
-use crate::config::{Host, WakeOnLan};
+use crate::config::{Host, Repo, WakeOnLan};
 use crate::daemon::{Daemon, now};
-use crate::db::TargetState;
+use crate::db::{RepoState, TargetState};
 use crate::ipc::RunKind;
 use crate::maint::Op;
 use crate::ssh::{self, Target};
@@ -81,6 +82,18 @@ pub fn target_late(schedule: &str, now: u64, last_success: Option<u64>) -> bool 
 /// (never checked) since borg-cube first saw the repo.
 pub fn check_due(schedule: &str, now: u64, last_check: Option<u64>, first_seen: u64) -> bool {
     prev_fire(schedule, now).is_some_and(|f| f > last_check.unwrap_or(first_seen))
+}
+
+/// Which repo check is due, if any. A verify does everything a check does
+/// (and records one), so when both are due only the verify runs.
+pub fn repo_check_due(repo: &Repo, now: u64, st: &RepoState) -> Option<Op> {
+    if check_due(&repo.verify_schedule, now, st.last_verify, st.first_seen) {
+        Some(Op::Verify)
+    } else if check_due(&repo.check_schedule, now, st.last_check, st.first_seen) {
+        Some(Op::Check)
+    } else {
+        None
+    }
 }
 
 /// The scheduler loop: start what's due, then sleep until the next thing
@@ -163,16 +176,21 @@ fn tick(d: &Arc<Daemon>) -> u64 {
         let Ok(st) = d.db.repo_state(&repo.name) else {
             continue;
         };
-        if !check_due(&repo.check_schedule, now, st.last_check, st.first_seen) {
+        let Some(op) = repo_check_due(repo, now, &st) else {
             at(next_fire(&repo.check_schedule, now));
+            at(next_fire(&repo.verify_schedule, now));
+            continue;
+        };
+        if st.frozen.is_some()
+            || d.has_live_job(RunKind::Check, &repo.name)
+            || d.has_live_job(RunKind::Verify, &repo.name)
+        {
             continue;
         }
-        if st.frozen.is_some() || d.has_live_job(RunKind::Check, &repo.name) {
-            continue;
-        }
-        info!(repo = %repo.name, "check due");
-        if let Err(e) = d.start_repo_op(&repo.name, Op::Check) {
-            warn!(repo = %repo.name, "check not started: {e}");
+        let what = op.kind();
+        info!(repo = %repo.name, "{what} due");
+        if let Err(e) = d.start_repo_op(&repo.name, op) {
+            warn!(repo = %repo.name, "{what} not started: {e}");
         }
     }
     next
@@ -248,6 +266,7 @@ origin = "https://b.example.com"
 [vault.localhost]
 path = "/srv/borg"
 check_schedule = "manual"
+verify_schedule = "manual"
 [backup.h]
 vaults   = ["localhost"]
 user     = "me"
@@ -357,6 +376,47 @@ schedules = { off = "manual" }
         assert!(!check_due(every5, T, None, p + 1));
         assert!(check_due(every5, T + 300, None, p + 1));
         assert!(!check_due(every5, T + 300, Some(T + 299), 0));
+    }
+
+    #[test]
+    fn a_due_verify_replaces_the_check() {
+        let cfg = crate::config::parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[vault.localhost]
+path = "/srv/borg"
+check_schedule  = "*/5 * * * *"
+verify_schedule = "*/10 * * * *"
+[backup.h]
+vaults   = ["localhost"]
+user     = "me"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources  = ["/home"]
+"#,
+        )
+        .unwrap();
+        let r = &cfg.repos["h@localhost"];
+        let p10 = prev_fire("*/10 * * * *", T).unwrap();
+        let st = |check: u64, verify: Option<u64>| RepoState {
+            first_seen: p10 - 1,
+            last_check: Some(check),
+            last_verify: verify,
+            ..Default::default()
+        };
+        // never verified, both fired: only the verify runs
+        assert_eq!(repo_check_due(r, T, &st(0, None)), Some(Op::Verify));
+        // verified after the last fire of both: nothing
+        assert_eq!(repo_check_due(r, T, &st(T, Some(T))), None);
+        // verified at T; at T+5m only the check schedule has fired again
+        let t5 = next_fire("*/5 * * * *", T).unwrap();
+        if t5 != next_fire("*/10 * * * *", T).unwrap() {
+            assert_eq!(repo_check_due(r, t5, &st(T, Some(T))), Some(Op::Check));
+        }
+        // manual verify: only checks
+        let mut m = r.clone();
+        m.verify_schedule = MANUAL.into();
+        assert_eq!(repo_check_due(&m, T, &st(0, None)), Some(Op::Check));
     }
 
     #[test]

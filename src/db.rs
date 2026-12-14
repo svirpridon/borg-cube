@@ -33,6 +33,11 @@ CREATE TABLE passkeys(
   sign_count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE web_sessions(id_hash TEXT PRIMARY KEY, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
 "#,
+    // 2: `borg check --verify-data` on its own schedule
+    r#"
+ALTER TABLE repo_state ADD COLUMN last_verify INTEGER;
+ALTER TABLE repo_state ADD COLUMN last_verify_ok INTEGER;
+"#,
 ];
 
 pub struct Db {
@@ -52,6 +57,8 @@ pub struct RepoState {
     pub frozen: Option<Frozen>,
     pub last_check: Option<u64>,
     pub last_check_ok: Option<bool>,
+    pub last_verify: Option<u64>,
+    pub last_verify_ok: Option<bool>,
 }
 
 type R<T> = Result<T, String>;
@@ -302,7 +309,8 @@ impl Db {
     pub fn repo_state(&self, repo: &str) -> R<RepoState> {
         self.c()
             .query_row(
-                "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok
+                "SELECT first_seen, frozen_at, frozen_reason, last_check, last_check_ok,
+                    last_verify, last_verify_ok
              FROM repo_state WHERE repo = ?1",
                 [repo],
                 |r| {
@@ -316,6 +324,8 @@ impl Db {
                         }),
                         last_check: r.get(3)?,
                         last_check_ok: r.get(4)?,
+                        last_verify: r.get(5)?,
+                        last_verify_ok: r.get(6)?,
                     })
                 },
             )
@@ -350,6 +360,20 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE repo_state SET last_check = ?2, last_check_ok = ?3 WHERE repo = ?1",
+                params![repo, at, ok],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    /// A verify is also a check (it does everything `check` does), so it
+    /// counts as one: a check due at the same time needn't run too.
+    pub fn record_verify(&self, repo: &str, at: u64, ok: bool) -> R<()> {
+        self.add_repo(repo, at)?;
+        self.c()
+            .execute(
+                "UPDATE repo_state SET last_check = ?2, last_check_ok = ?3,
+                   last_verify = ?2, last_verify_ok = ?3 WHERE repo = ?1",
                 params![repo, at, ok],
             )
             .map(|_| ())
@@ -658,6 +682,41 @@ mod tests {
             Some(RunKind::BreakLock)
         );
         assert_eq!(from_word::<RunStatus>("nope".into()), None);
+    }
+
+    #[test]
+    fn a_verify_counts_as_a_check() {
+        let db = Db::memory();
+        db.add_repo("r", 5).unwrap();
+        db.record_verify("r", 10, false).unwrap();
+        db.record_check("r", 20, true).unwrap();
+        let s = db.repo_state("r").unwrap();
+        assert_eq!((s.last_check, s.last_check_ok), (Some(20), Some(true)));
+        assert_eq!(
+            (s.last_verify, s.last_verify_ok),
+            (Some(10), Some(false)),
+            "a later check doesn't clear a failed verify"
+        );
+        db.record_verify("r", 30, true).unwrap();
+        let s = db.repo_state("r").unwrap();
+        assert_eq!((s.last_check, s.last_verify), (Some(30), Some(30)));
+    }
+
+    #[test]
+    fn migrates_a_version_1_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{}; PRAGMA user_version = 1;", MIGRATIONS[0]))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO repo_state(repo, first_seen, last_check, last_check_ok)
+             VALUES ('r', 5, 6, 1)",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let s = db.repo_state("r").unwrap();
+        assert_eq!((s.last_check, s.last_check_ok), (Some(6), Some(true)));
+        assert_eq!((s.last_verify, s.last_verify_ok), (None, None));
     }
 
     #[test]

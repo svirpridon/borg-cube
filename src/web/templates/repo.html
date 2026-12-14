@@ -8,6 +8,7 @@
 <code>borg-cube msg restore</code> with paths).</p>
 {% if status %}<p class="muted"><code>{{ status.location }}</code> · {{ status.archives }} archives
   · check: {% if status.last_check %}<span class="st {{ 'ok' if status.last_check_ok else 'bad' }}">{{ "ok" if status.last_check_ok else "failed" }}</span> {{ status.last_check|ago|short }} ago{% else %}never{% endif %}{% if status.next_check %}, next in {{ status.next_check|until|short }}{% endif %}
+  · verify: {% if status.last_verify %}<span class="st {{ 'ok' if status.last_verify_ok else 'bad' }}">{{ "ok" if status.last_verify_ok else "failed" }}</span> {{ status.last_verify|ago|short }} ago{% else %}never{% endif %}{% if status.next_verify %}, next in {{ status.next_verify|until|short }}{% endif %}
   {% if status.busy %}· <span class="st run">{{ status.busy }}</span>{% endif %}
   {% if status.frozen %}· <span class="st bad">frozen</span>{% endif %}</p>{% endif %}
 <table>

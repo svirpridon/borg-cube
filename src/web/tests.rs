@@ -271,6 +271,17 @@ async fn setup_register_login_and_use() {
     let r = send(&d, get("/", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("<h3>laptop</h3>"), "{}", r.body);
+    assert!(!r.body.contains("verify failed"), "{}", r.body);
+    d.db.record_verify("laptop@localhost", now(), false)
+        .unwrap();
+    let r = send(&d, get("/", Some(&cookie))).await;
+    assert!(r.body.contains("verify failed"), "{}", r.body);
+    let r = send(&d, get("/repos/laptop@localhost", Some(&cookie))).await;
+    assert!(
+        r.body.contains("verify: <span class=\"st bad\">failed"),
+        "{}",
+        r.body
+    );
     // "Took" is the run's length, not time since the epoch
     d.db.save_run(&crate::ipc::RunInfo {
         id: "took-run".into(),
@@ -514,6 +525,14 @@ async fn monitor_urls_need_no_login_and_leak_nothing() {
         .unwrap();
     check("/health/backups", ok, "ok").await;
     check("/health/backups/laptop/localhost", ok, "ok").await;
+
+    // a failed verify isn't cleared by a later check that passes
+    d.db.record_verify("laptop@localhost", now(), false)
+        .unwrap();
+    d.db.record_check("laptop@localhost", now(), true).unwrap();
+    check("/health/backups/laptop", down, "check-failed").await;
+    d.db.record_verify("laptop@localhost", now(), true).unwrap();
+    check("/health/backups/laptop", ok, "ok").await;
 
     // a failed check, then a frozen repo, then a failed backup: the worst wins
     d.db.record_check("laptop@localhost", now(), false).unwrap();
