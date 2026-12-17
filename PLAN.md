@@ -1322,7 +1322,9 @@ Made:
 28. The tamper check runs right after each create, under the same repo
     lock; prune and compact still wait until the client is released.
 29. On startup, stale locks in local repos are broken (nothing else can be
-    using them), instead of relying on borg's pid check.
+    using them), instead of relying on borg's pid check. The daemon holds
+    a lock file on its state volume and each local vault root, so no second
+    daemon can be using them either (decision 66).
 30. The binary is built in `rust:alpine` (local tests, CI and the image), so
     the bundled SQLite compiles against musl without a cross toolchain.
 
@@ -1345,6 +1347,9 @@ Made:
     something (a mounted ext4 has `lost+found`): an empty directory is most
     likely a disk that didn't mount. `msg init` creates one regardless.
     (Replaces tracking when each repo was first seen to exist.) *(Changed 2026-11-30.)*
+    A repo borg-cube has known (archives in its index, or a saved key) is
+    never re-created on start: a lost disk, a wrong remote path or a reset
+    rsync.net account fails the init run instead. *(Decision 64.)*
 37. Host commands (`mount`, `unmount`, `extend`, `restore`) take the repo
     as `--repo`, defaulting to the host's first repo, so the common case
     is `msg mount laptop` rather than `msg mount laptop laptop`.
@@ -1490,5 +1495,20 @@ through an append-only `serve`):
     `v*` tag push `image.yml` passes it as the `VERSION` build arg
     (`BORG_CUBE_VERSION`, "v" dropped). Other builds report Cargo.toml's
     version. A release is just a tag; Cargo.toml needn't be bumped.
+64. The daemon's own init (on start) doesn't re-create a repo it has known:
+    archives in the index, or a saved key. It fails, naming the path and
+    `msg init`, which still creates a new repo on purpose, logs how many
+    archives it drops from the index and sets the old key copy aside.
+65. Prune and compact wait while the repo's last check or verify failed
+    (compact would rewrite segments around the damage); backups go on. A
+    passing check clears a failed check; a failed verify takes a passing
+    verify (as `check-failed` health). Repair is the remedy, so it doesn't
+    wait.
+66. At start the daemon takes an exclusive lock (`flock`) on
+    `/var/lib/borg-cube/daemon.lock` and on `.borg-cube.lock` in each local
+    vault root, and refuses to start if one is held: a second daemon on the
+    same volumes would break the first one's live borg locks. A lock file
+    it can't create is only a warning, and doesn't make an empty vault
+    look mounted. Needs Rust 1.89 (`File::try_lock`), now the MSRV.
 
 Still open: none.

@@ -202,7 +202,10 @@ an `init` run that adopts it if it's
 there and creates it if not. A local repo is only created if the local
 vault's directory already holds something, so a disk that didn't mount
 doesn't get a fresh empty repo; `msg init <host> localhost` creates one
-regardless.
+regardless. A repo borg-cube has known is never re-created on its own: if
+it goes missing (a disk swapped, a wrong remote path, a reset rsync.net
+account), the init run fails and says so. Once you've checked,
+`msg init <host> <vault>` starts a new, empty repo.
 
 **Keys.** Repos use borg's repokey encryption: the key is stored in the
 repo, protected by the host's passphrase, and the repo can't be read
@@ -237,7 +240,14 @@ archives. It's a CLI command only, not in the web UI.
 
 **A stale lock** on a remote repo (after a crash) makes jobs fail with a
 lock timeout; `borg-cube msg break-lock <host> <vault>` clears it. Local repos'
-stale locks are cleared at startup.
+stale locks are cleared at startup. Only one daemon may use a state volume
+or a local vault: a second one refuses to start.
+
+**A failed check or verify** holds prune and compact for that repo (backups
+go on), so nothing is deleted or rewritten around the damage. Find the
+cause first (memtest, smartctl, dmesg), then run the check again, or
+`borg-cube msg repair <host> <vault> --yes` (`--verify-data` after a
+failed verify).
 
 ## Monitoring (Uptime Kuma etc.)
 

@@ -283,12 +283,17 @@ would be an optional per-vault `storage_quota = "500G"`, passed to
 
 ## Progress
 
-- **Step 1 (findings 7, 2, 3, 1): built**, not yet committed. Recorded as
+- **Step 1 (findings 7, 2, 3, 1): built and committed** (70236bf). Recorded as
   PLAN.md decisions 56–59. Unit tests cover the new checks. `m2.sh` adds
   three cases: `forgeborg` (a future-dated archive), `rekeyborg` (a changed
   key passphrase, recovered with `borg key import` of the saved copy), and
   a reindex after a cancelled `slowevilborg` create. All of m2 passes.
-- Steps 2–4: not started. Decisions 60–62 are recorded in PLAN.md.
+- **Step 2 (findings 4, 6, 8): built.** PLAN.md decisions 64–66. "Known"
+  for finding 4 is archives in the index or a saved key (the key copy from
+  step 1 covers repos with no archives yet). m2 adds prune and compact
+  refused after a failed check; m10 adds the vanished remote repo across
+  a restart and a second daemon on the same state volume and vault.
+- Steps 3–4: not started. Decisions 60–62 are recorded in PLAN.md.
 
 ## Order of work
 

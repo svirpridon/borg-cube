@@ -941,14 +941,69 @@ fn write_known_hosts(cfg: &Config) -> Result<(), String> {
     std::fs::write(&p, hostkeys::known_hosts(cfg)).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Before the daemon starts: the runtime dir, known_hosts,
-/// the database (marking runs a crash left behind) and the control socket.
-fn prepare(cfg: &Config) -> Result<(UnixListener, Db), String> {
+/// The lock a daemon holds on its state volume, and on each local vault
+/// root (`maint::VAULT_LOCK`).
+const STATE_LOCK: &str = "daemon.lock";
+
+/// One daemon per state volume and per local vault: a second one (another
+/// container on the same volumes, or a restart that overlaps the old one)
+/// would mark the first one's runs interrupted and break its live borg
+/// locks at startup. The locks are held while the returned files are open.
+fn lock_volumes(cfg: &Config) -> Result<Vec<File>, String> {
+    let mut locks = vec![paths::state_dir().join(STATE_LOCK)];
+    for r in cfg.repos.values() {
+        if let RepoLocation::Local { path } = &r.location
+            && let Some(root) = path.parent()
+            && root.is_dir()
+        {
+            let p = root.join(maint::VAULT_LOCK);
+            if !locks.contains(&p) {
+                locks.push(p);
+            }
+        }
+    }
+    let mut held = Vec::new();
+    for p in locks {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&p);
+        let f = match opened {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("{}: {e}; not locked against a second daemon", p.display());
+                continue;
+            }
+        };
+        match f.try_lock() {
+            Ok(()) => held.push(f),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "another borg-cube daemon holds {}: two daemons on the same volume would \
+                     break each other's borg locks. Stop the other one first",
+                    p.display()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                warn!("{}: {e}; not locked against a second daemon", p.display());
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// Before the daemon starts: the runtime dir, known_hosts, the volume
+/// locks, the database (marking runs a crash left behind) and the control
+/// socket.
+fn prepare(cfg: &Config) -> Result<(UnixListener, Db, Vec<File>), String> {
     secrets::ensure_private_dir(&paths::runtime_dir())?;
     write_known_hosts(cfg)?;
     for dir in [paths::logs_dir(), paths::state_dir().join("borg")] {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    // Before anything that assumes it's the only daemon.
+    let locks = lock_volumes(cfg)?;
     let db = Db::open(&paths::state_dir().join("borg-cube.db"))?;
     let n = db.interrupt_unfinished(now())?;
     if n > 0 {
@@ -965,7 +1020,7 @@ fn prepare(cfg: &Config) -> Result<(UnixListener, Db), String> {
     let l = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("{}: {e}", sock.display()))?;
-    Ok((l, db))
+    Ok((l, db, locks))
 }
 
 /// `borg-cube daemon`. Returns the process exit code.
@@ -995,7 +1050,8 @@ pub async fn run() -> i32 {
         return 2;
     }
 
-    let (listener, db) = match prepare(&cfg) {
+    // `_locks` stays open until the daemon exits.
+    let (listener, db, _locks) = match prepare(&cfg) {
         Ok(l) => l,
         Err(e) => {
             error!("{e}");

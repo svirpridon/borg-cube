@@ -286,17 +286,41 @@ async fn init(
     {
         return Err(listed.error("looking for the repo").into());
     }
-    if auto
-        && let RepoLocation::Local { path } = &repo.location
-        && let Some(root) = path.parent()
-    {
-        refuse_empty_volume(root, &repo.host, &repo.vault)?;
+    let archives = d.db.archive_count(&repo.name)?;
+    let key = saved_key(&repo.name)?.is_some();
+    if auto {
+        // A repo borg-cube has known doesn't come back as a fresh, empty
+        // one on its own: a lost disk, a wrong remote path or a reset
+        // account needs a human.
+        if archives > 0 || key {
+            return Err(format!(
+                "repo {} is gone from {url}, but borg-cube knew it ({archives} archive(s) in \
+                 the index{}). Check the disk or the vault's path. To start a new, empty repo \
+                 instead, run `borg-cube msg init {} {}`",
+                repo.name,
+                if key { ", a saved key" } else { "" },
+                repo.host,
+                repo.vault
+            )
+            .into());
+        }
+        if let RepoLocation::Local { path } = &repo.location
+            && let Some(root) = path.parent()
+        {
+            refuse_empty_volume(root, &repo.host, &repo.vault)?;
+        }
     }
     d.log(run, format!("creating repo at {url}"));
     server_borg(d, repo, borg::init_args(), run, stop)
         .await?
         .require("init")?;
     // A new repo: whatever the index held under this name is stale.
+    if archives > 0 {
+        d.log(
+            run,
+            format!("index: dropped the {archives} archive(s) of the repo that was here"),
+        );
+    }
     d.db.clear_archives(&repo.name)?;
     match export_key(d, repo, run, stop).await? {
         Some(key) => save_key(d, repo, &key, run)?,
@@ -314,10 +338,16 @@ async fn init(
     Ok(())
 }
 
+/// The daemon's lock file in a local vault root (see `daemon::lock_volumes`).
+pub const VAULT_LOCK: &str = ".borg-cube.lock";
+
 /// An empty repos volume is most likely a disk that didn't mount (a
-/// mounted ext4 has `lost+found`): don't create a fresh repo in it.
+/// mounted ext4 has `lost+found`): don't create a fresh repo in it. The
+/// daemon's own lock file doesn't count.
 fn refuse_empty_volume(dir: &std::path::Path, host: &str, vault: &str) -> Result<(), String> {
-    let empty = std::fs::read_dir(dir).map_or(true, |mut e| e.next().is_none());
+    let empty = std::fs::read_dir(dir).map_or(true, |mut e| {
+        e.all(|f| f.is_ok_and(|f| f.file_name() == VAULT_LOCK))
+    });
     if empty {
         return Err(format!(
             "not creating repo {}: {} is empty or missing, so its disk may not be mounted. \
@@ -327,6 +357,39 @@ fn refuse_empty_volume(dir: &std::path::Path, host: &str, vault: &str) -> Result
         ));
     }
     Ok(())
+}
+
+/// Why prune and compact must wait, if the last check or verify failed:
+/// compact rewrites segments around the damage. A passing check clears a
+/// failed check; a failed verify takes a passing verify.
+fn damage_refusal(repo: &Repo, what: &str, st: &RepoState) -> Option<String> {
+    let (failed, again) = if st.last_verify_ok == Some(false) {
+        ("verify", format!("msg verify {} {}", repo.host, repo.vault))
+    } else if st.last_check_ok == Some(false) {
+        ("check", format!("msg check {} {}", repo.host, repo.vault))
+    } else {
+        return None;
+    };
+    Some(format!(
+        "repo {} failed its last {failed}, so no {what} (backups still run). Find the cause \
+         first (memtest, smartctl, dmesg), then run `borg-cube {again}`, or repair it: \
+         `borg-cube msg repair {} {} --yes{}`",
+        repo.name,
+        repo.host,
+        repo.vault,
+        if failed == "verify" {
+            " --verify-data"
+        } else {
+            ""
+        }
+    ))
+}
+
+fn refuse_if_damaged(d: &Daemon, repo: &Repo, what: &str) -> Result<(), String> {
+    match damage_refusal(repo, what, &d.db.repo_state(&repo.name)?) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn refuse_if_frozen(d: &Daemon, repo: &Repo, what: &str) -> Result<(), String> {
@@ -553,6 +616,7 @@ async fn prune(
     run: &str,
     stop: &mut Stop,
 ) -> Result<RunStatus, JobError> {
+    refuse_if_damaged(d, repo, "prune")?;
     before_deleting(d, repo, "prune", run, stop).await?;
     let mut status = RunStatus::Succeeded;
     let host = &repo.host;
@@ -597,6 +661,7 @@ async fn before_deleting(
 }
 
 async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
+    refuse_if_damaged(d, repo, "compact")?;
     before_deleting(d, repo, "compact", run, stop).await?;
     server_borg(d, repo, borg::compact_args(), run, stop)
         .await?
@@ -736,8 +801,9 @@ fn retention_text(r: &crate::config::Retention) -> String {
     parts.join(", ")
 }
 
-/// At startup nothing of borg-cube's can be using a local repo, so any
-/// lock in one is stale (left by a hard kill). Clearing it here means a
+/// At startup nothing of borg-cube's can be using a local repo (the daemon
+/// holds the vault's lock file, so no other daemon is running on it), so
+/// any lock in one is stale (left by a hard kill). Clearing it here means a
 /// reused pid can never make a stale lock look live.
 pub async fn break_stale_local_locks(d: &Arc<Daemon>, cfg: &Config) {
     for repo in cfg.repos.values() {
@@ -807,6 +873,43 @@ sources  = ["/home"]
     }
 
     #[test]
+    fn a_failed_check_holds_prune_and_compact() {
+        let c = crate::config::parse(
+            r#"
+[web]
+origin = "https://b.example.com"
+[vault.localhost]
+path = "/srv/borg"
+[backup.h]
+vaults   = ["localhost"]
+user     = "me"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+sources  = ["/home"]
+"#,
+        )
+        .unwrap();
+        let r = &c.repos["h@localhost"];
+        let st = |check, verify| RepoState {
+            last_check_ok: check,
+            last_verify_ok: verify,
+            ..Default::default()
+        };
+        assert_eq!(damage_refusal(r, "prune", &st(None, None)), None);
+        assert_eq!(
+            damage_refusal(r, "prune", &st(Some(true), Some(true))),
+            None
+        );
+        let e = damage_refusal(r, "prune", &st(Some(false), None)).unwrap();
+        assert!(e.contains("failed its last check, so no prune"), "{e}");
+        assert!(e.contains("`borg-cube msg check h localhost`"), "{e}");
+        assert!(e.ends_with("--yes`"), "{e}");
+        // A passing check doesn't clear a failed verify.
+        let e = damage_refusal(r, "compact", &st(Some(true), Some(false))).unwrap();
+        assert!(e.contains("failed its last verify, so no compact"), "{e}");
+        assert!(e.ends_with("--yes --verify-data`"), "{e}");
+    }
+
+    #[test]
     fn an_empty_volume_is_not_trusted() {
         let dir = std::env::temp_dir().join(format!("bc-vol-{}", std::process::id()));
         assert!(
@@ -816,6 +919,11 @@ sources  = ["/home"]
         );
         std::fs::create_dir_all(&dir).unwrap();
         assert!(refuse_empty_volume(&dir, "h", "localhost").is_err());
+        std::fs::write(dir.join(VAULT_LOCK), "").unwrap();
+        assert!(
+            refuse_empty_volume(&dir, "h", "localhost").is_err(),
+            "the lock file doesn't count"
+        );
         std::fs::create_dir(dir.join("lost+found")).unwrap();
         assert!(refuse_empty_volume(&dir, "h", "localhost").is_ok());
         std::fs::remove_dir_all(&dir).unwrap();

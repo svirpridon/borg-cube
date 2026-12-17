@@ -2,7 +2,7 @@
 name = "borg-cube"
 version = "0.1.3"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Pull-style borg backups: borg runs on the client, repos and credentials stay on the server"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/svirpridon/borg-cube"
