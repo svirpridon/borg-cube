@@ -145,12 +145,38 @@ const NOT_EMPTY: i32 = 3;
 /// one: a restore never overwrites.
 fn into_new_dir(dest: &str) -> Vec<String> {
     let q = quote(dest);
+    let msg = quote(&format!("borg-cube: {dest} is not empty"));
     vec![
         format!(
-            "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then echo \"borg-cube: {} is not empty\" >&2; exit {NOT_EMPTY}; fi",
-            dest.replace('"', "")
+            "if [ -e {q} ] && [ -n \"$(ls -A {q} 2>/dev/null)\" ]; then printf '%s\\n' {msg} >&2; exit {NOT_EMPTY}; fi"
         ),
         format!("mkdir -p -- {q}"),
         format!("cd -- {q}"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hostile_destination_stays_text() {
+        let base = std::env::temp_dir().join(format!("bc-restore-{}", std::process::id()));
+        let marker = base.join("pwned");
+        let dest = format!(
+            "{}/x$(touch {m})`touch {m}`\"; touch {m}; \"",
+            base.display(),
+            m = marker.display()
+        );
+        std::fs::create_dir_all(format!("{dest}/full")).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &into_new_dir(&dest).join("\n")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(NOT_EMPTY));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(err, format!("borg-cube: {dest} is not empty\n"));
+        assert!(!marker.exists(), "nothing in the path ran");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

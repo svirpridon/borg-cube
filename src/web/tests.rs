@@ -406,13 +406,42 @@ async fn setup_register_login_and_use() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Unfreeze accepts a deletion: CLI only, not for a stolen web session.
     let r = send(
         &d,
         post_form(
             "/action",
             ORIGIN,
             &cookie,
-            "action=unfreeze&repo=laptop&back=//evil.example.com",
+            "action=unfreeze&repo=laptop&back=/",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=cancel&run=nope&back=//evil.example.com",
+        ),
+    )
+    .await;
+    assert!(
+        r.headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/?")
+    );
+    // Browsers read `/\` as `//`.
+    let r = send(
+        &d,
+        post_form(
+            "/action",
+            ORIGIN,
+            &cookie,
+            "action=cancel&run=nope&back=%2F%5Cevil.example.com",
         ),
     )
     .await;
@@ -555,4 +584,19 @@ async fn monitor_urls_need_no_login_and_leak_nothing() {
         send(&d, get("/healthz", None)).await.status,
         StatusCode::SEE_OTHER
     );
+}
+
+#[test]
+fn a_ceremony_flood_evicts_the_oldest() {
+    let mut m = HashMap::new();
+    for i in 0..MAX_CEREMONIES {
+        insert_capped(&mut m, format!("flood{i}"), (), 10, 100 + i as u64);
+    }
+    insert_capped(&mut m, "real".into(), (), 10, 2000);
+    assert_eq!(m.len(), MAX_CEREMONIES);
+    assert!(m.contains_key("real"), "a new ceremony is always held");
+    assert!(!m.contains_key("flood0"), "the oldest went");
+    // Expired ones go first.
+    insert_capped(&mut m, "later".into(), (), 1500, 3000);
+    assert_eq!(m.len(), 2);
 }

@@ -36,8 +36,10 @@ For each due host, the daemon opens an SSH master connection, checks the
 client's borg, creates a private temp dir, forwards a socket into it and
 feeds a bootstrap script to `sh -s` on stdin: the passphrase reaches borg
 only through its environment. Afterwards it tears everything down on both
-machines, checks the repo for vanished archives, then prunes and compacts
-by the vault's retention.
+machines, runs the tamper check on the repo, then prunes by the vault's
+retention. The space prune frees comes back after the next passing verify
+(below), which compacts the repo in the same run: until then, anything a
+client deleted or overwrote can still be rolled back.
 
 Each repo also gets a `borg check` weekly (`check_schedule`) and a
 `borg check --verify-data` monthly (`verify_schedule`), set per vault.
@@ -226,7 +228,8 @@ reindex stop for that repo; backups go on. With append-only repos (the
 default) a deletion can be rolled back: see borg's documentation on
 append-only mode. Remove unexpected archives by hand, and put a changed
 key back as above. Then `borg-cube msg unfreeze <host> <vault>` accepts the
-repo as it is (its archives and its key).
+repo as it is (its archives and its key). Unfreezing is CLI-only, not in
+the web UI.
 
 **A damaged repo** (a check or verify failed): find the cause first —
 `memtest86+`, `smartctl`, `dmesg` — because a repair on faulty hardware

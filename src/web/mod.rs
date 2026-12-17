@@ -130,12 +130,9 @@ impl WebState {
     /// Hold a ceremony's state (the challenge) for its verify request.
     fn begin(&self, p: Pending) -> String {
         let id = URL_SAFE_NO_PAD.encode(webauthn::random::<16>());
-        let mut m = self.ceremonies.lock().expect("lock");
         let t = now();
-        m.retain(|_, (_, exp)| *exp > t);
-        if m.len() < 1000 {
-            m.insert(id.clone(), (p, t + CHALLENGE_TTL));
-        }
+        let mut m = self.ceremonies.lock().expect("lock");
+        insert_capped(&mut m, id.clone(), p, t, t + CHALLENGE_TTL);
         id
     }
 
@@ -153,6 +150,25 @@ impl WebState {
             s.issued = 0;
         }
     }
+}
+
+/// The most ceremonies held at once.
+const MAX_CEREMONIES: usize = 1000;
+
+/// Hold `v` until `exp`, dropping expired entries; when full, the oldest
+/// goes. `/login/options` is public, so a flood must not lock out a real
+/// login (which then only needs to finish before 1000 newer ones start).
+fn insert_capped<V>(m: &mut HashMap<String, (V, u64)>, id: String, v: V, now: u64, exp: u64) {
+    m.retain(|_, (_, e)| *e > now);
+    while m.len() >= MAX_CEREMONIES {
+        let oldest = m
+            .iter()
+            .min_by_key(|(_, (_, e))| *e)
+            .map(|(k, _)| k.clone())
+            .expect("not empty");
+        m.remove(&oldest);
+    }
+    m.insert(id, (v, exp));
 }
 
 // ---------------------------------------------------------------- server
@@ -560,7 +576,6 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
             vault,
             duration: opt(&f.duration),
         },
-        "unfreeze" => Request::Unfreeze { host, vault },
         "restore" => Request::Restore {
             host,
             vault,
@@ -570,7 +585,8 @@ async fn action(State(d): State<Arc<Daemon>>, Form(f): Form<ActionForm>) -> Resp
         },
         other => return bad(format!("unknown action {other:?}")),
     };
-    let back = if f.back.starts_with('/') && !f.back.starts_with("//") {
+    // Browsers read `/\` as `//`, so a backslash anywhere is refused too.
+    let back = if f.back.starts_with('/') && !f.back.starts_with("//") && !f.back.contains('\\') {
         f.back.split('?').next().unwrap_or("/").to_string()
     } else {
         "/".to_string()

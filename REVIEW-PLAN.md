@@ -293,7 +293,21 @@ would be an optional per-vault `storage_quota = "500G"`, passed to
   step 1 covers repos with no archives yet). m2 adds prune and compact
   refused after a failed check; m10 adds the vanished remote repo across
   a restart and a second daemon on the same state volume and vault.
-- Steps 3–4: not started. Decisions 60–62 are recorded in PLAN.md.
+- **Step 2: committed** (fb5e7b7), tagged v0.1.5.
+- **Step 3 (findings 5, 9): built.** Experiment (2026-12-16): a client
+  with the passphrase *can* overwrite a chunk through `serve
+  --append-only` (`Repository.put` supersedes the old PUT); the original
+  stays in its old segment until compact; plain `check` passes and only
+  `--verify-data` or a restore notices. So the compact runs in the same
+  job as a passing verify, under the repo lock, instead of on its own
+  schedule a day later (PLAN.md decision 60, which replaces
+  `compact_schedule`). Unfreeze is gone from the web actions; the banner
+  shows the command.
+- **Step 4 (findings 10, 11, 12): built.** Restore's "not empty" message
+  is printed with `printf '%s\n'` of a quoted string (unit test runs it in
+  `sh` with a `$(…)`/backtick path); mount recovery escapes the mount dir
+  for `pgrep`'s regex (`shell::ere_literal`, checked against `grep -E`);
+  a full ceremony table evicts the oldest; `back` with a `\` goes to `/`.
 
 ## Order of work
 

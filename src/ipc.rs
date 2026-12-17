@@ -111,13 +111,17 @@ pub enum Request {
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// Prune a repo by the vault's retention, then compact.
+    /// Prune a repo by the vault's retention (the space is freed by the
+    /// compact after the next passing verify).
     Prune {
         host: String,
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
-    /// Free the space of deleted archives.
+    /// Verify the repo, then free the space of deleted archives.
+    ///
+    /// The compact runs only straight after a passing verify (see `verify`),
+    /// so this takes as long as a verify.
     Compact {
         host: String,
         /// The vault (default: the host's first).
@@ -132,7 +136,9 @@ pub enum Request {
     /// Check a repo and decrypt every chunk (`borg check --verify-data`).
     ///
     /// Slow: reads the whole repo (over the WAN for a remote vault). It
-    /// finds data damaged before it was written, which `check` can't.
+    /// finds data damaged before it was written, which `check` can't. If it
+    /// passes, the repo is compacted in the same run: until then, anything
+    /// deleted or overwritten can still be rolled back.
     Verify {
         host: String,
         /// The vault (default: the host's first).
@@ -165,7 +171,7 @@ pub enum Request {
     },
     /// Clear a tamper freeze, after a human has looked.
     ///
-    /// The index then follows the repo as it is.
+    /// The index then follows the repo as it is. CLI only.
     Unfreeze {
         host: String,
         /// The vault (default: the host's first).

@@ -231,8 +231,9 @@ Notes:
   next.
 - The client reads its files once per repo. Borg keeps a separate chunk cache
   per repo id, so the two don't fight.
-- Prune, compact and the archive-list update for each repo run **after the client session
+- Prune and the archive-list update for each repo run **after the client session
   closes**, so a laptop can go back to sleep as soon as its creates are done.
+  Compact runs only straight after a passing verify (decision 60).
 - Schedule is per host, and a host's `schedules = { <vault> = "<cron>" }`
   overrides it per target (e.g. offsite daily, local hourly; or
   `"manual"`). A session runs only the targets that are due.
@@ -307,7 +308,8 @@ all three cases. Only `user` and `borg_command` differ.
 | `mount` | client | through the tunnel, on demand (UI or CLI) |
 | `init` | server | automatically for repos new to the config (or `msg init`); local, or over the server's SSH for remote repos (repokey mode) |
 | list archives | server | `list --json` into SQLite |
-| prune / compact | server | after the client session, under the repo lock |
+| prune | server | after the client session, under the repo lock |
+| compact | server | in the verify's job, only if the verify passed (decision 60) |
 | check | server | on its own schedule |
 | verify (`check --verify-data`) | server | on its own schedule, monthly by default |
 | restore to client | client | through the tunnel, `extract`, into a new dir |
@@ -633,8 +635,9 @@ no htmx, no JS build step. Every button is a plain HTML form POST.
 - **Archives:** repo → archive list (time, size, file count), from SQLite.
 - **Mount:** "Mount on <host>" per (host, repo) and per archive; "Unmount"
   and "Extend" on an active mount. Shows the client path to open.
-- **Read-only apart from "run now", "cancel", "mount", "unmount", "extend",
-  "unfreeze" and deleting a run.** It never edits config.
+- **Read-only apart from "run now", "cancel", "mount", "unmount", "extend"
+  and deleting a run.** It never edits config. Unfreeze is CLI-only
+  (decision 61): the frozen banner shows the command.
 - Each of these is a call to the same daemon API the CLI uses (see "CLI");
   the web layer adds auth and HTML, nothing else.
 
@@ -720,7 +723,7 @@ them all.
 | `restore <host> <archive> [<path>…] [--vault V] [--to DIR]` | extract onto the client into a new or empty dir (default `<home>/borg-cube-restore/<vault>-<time>`) |
 | `extend <host> [--vault V] [--for 1h]` | add time to a mount |
 | `init <host> [<vault>]` | create the repo, or adopt it if it's there; unlike the automatic init, creates a local repo even in an empty local vault |
-| `prune`, `compact`, `check`, `verify` `<host> [<vault>]` | maintenance now (`verify` = `check --verify-data`) |
+| `prune`, `compact`, `check`, `verify` `<host> [<vault>]` | maintenance now (`verify` = `check --verify-data`, then a compact if it passed; `compact` = the same) |
 | `repair <host> [<vault>] --yes [--verify-data]` | `borg check --repair`, then reindex and check (decision 55); not in the UI |
 | `reindex [<host>] [<vault>]` | rebuild archive rows from the repos (all, a host's, or one) |
 | `unfreeze <host> [<vault>]` | clear a tamper freeze, after a human has looked |
@@ -1482,12 +1485,20 @@ through an append-only `serve`):
     skipped one, a reindex would otherwise erase the evidence.
 59. A tamper-check freeze fails the step that found it, so a prune or
     compact never depends on reading the freeze back from SQLite.
-60. *(Decided, not built yet.)* Compact gets its own per-vault
-    `compact_schedule` (default monthly, after the verify) and runs only
-    if the last verify passed and the repo isn't frozen; the prune after a
-    session no longer compacts. Why: borg 1's append-only protection lasts
-    only until a compact, and borg-cube compacted hourly.
-61. *(Decided, not built yet.)* `unfreeze` is CLI-only, like `repair`: it
+60. Compact runs only in the same job as a passing verify, under the one
+    repo lock, so no client can write between them: every scheduled
+    `verify` compacts when it passes, and `msg compact` verifies first. The
+    prune after a session no longer compacts. Why: borg 1's append-only
+    protection lasts only until a compact, and borg-cube compacted hourly.
+    Tested (2026-12-16): a client with the passphrase can `put` new
+    contents under an existing chunk id through `serve --append-only`; the
+    original stays in its old segment until a compact deletes it, a plain
+    `check` passes, and only `--verify-data` (or a restore) sees it. A
+    separate compact schedule would leave a gap after the verify. Space
+    that prune frees comes back at the next verify (monthly by default);
+    with `verify_schedule = "manual"` nothing is compacted on its own.
+    (Replaces the planned `compact_schedule`.)
+61. `unfreeze` is CLI-only, like `repair`: it
     accepts a deletion that the next prune and compact make permanent, and
     a stolen web session shouldn't be enough for that.
 62. No `serve --storage-quota` for now.

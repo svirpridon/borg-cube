@@ -229,11 +229,14 @@ clean_both_ends "after locks"
 step "check, verify and reindex"
 check "check laptop offsite" sh -c 'podman exec bc-server borg-cube msg check laptop offsite --wait >/dev/null'
 check "status shows the check passed" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"laptop@offsite\"[^}]*\"last_check_ok\":true'"
+pid=$(json runs --repo laptop@localhost | grep -o '"id":"[^"]*",[^}]*"kind":"prune"[^}]*"status":"Succeeded"' | head -1 | cut -d'"' -f4)
+check "a session's prune ($pid) doesn't compact" sh -c "podman exec bc-server borg-cube msg log $pid | grep -q 'borg prune' && ! podman exec bc-server borg-cube msg log $pid | grep -q 'borg compact'"
 for v in localhost offsite; do
   vid=$(json verify laptop $v | run_ids)
   check "verify laptop $v ($vid)" wait_idle 120
   check "$v: the verify succeeded" sh -c "podman exec bc-server borg-cube msg runs -n 3 --json | grep -q '\"id\":\"$vid\",[^}]*\"kind\":\"verify\"[^}]*\"status\":\"Succeeded\"'"
   check "$v: it ran check --verify-data" sh -c "podman exec bc-server borg-cube msg log $vid | grep -q 'borg check --verify-data'"
+  check "$v: and compacted after it passed" sh -c "podman exec bc-server borg-cube msg log $vid | grep -A1000 'verify passed: compacting' | grep -q 'borg compact'"
   check "$v: status shows the verify passed" sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"laptop@$v\"[^}]*\"last_verify_ok\":true'"
 done
 
@@ -251,7 +254,6 @@ if msg check laptop localhost --wait >/dev/null 2>&1; then bad "check passed a d
 check "the failed check suggests a repair" sh -c "podman exec bc-server borg-cube msg log \$(podman exec bc-server borg-cube msg runs --repo laptop@localhost -n 1 --json | grep -o '\"id\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4) | grep -q 'msg repair laptop localhost --yes'"
 if msg prune laptop localhost --wait >/dev/null 2>&1; then bad "pruned a repo that failed its check"; else ok "prune waits for a passing check"; fi
 check "and says why" sh -c "podman exec bc-server borg-cube msg runs --repo laptop@localhost -n 1 --json | grep -q 'failed its last check, so no prune'"
-if msg compact laptop localhost --wait >/dev/null 2>&1; then bad "compacted a repo that failed its check"; else ok "so does compact"; fi
 check "repair without --yes is refused" sh -c "podman exec bc-server borg-cube msg repair laptop localhost 2>&1 | grep -q 'can lose data'"
 check "repair --yes" sh -c 'podman exec bc-server borg-cube msg repair laptop localhost --yes --wait >/dev/null'
 st=$(status)

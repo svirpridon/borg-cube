@@ -32,11 +32,12 @@ pub enum Op {
     /// something (ext4's `lost+found`, other repos), so an unmounted disk
     /// doesn't get a fresh empty repo.
     AutoInit,
-    /// Prune the host's archives, then compact.
+    /// Prune the host's archives (no compact: see `Verify`).
     Prune,
+    /// A verify, then the compact (`msg compact`).
     Compact,
     Check,
-    /// `check --verify-data`.
+    /// `check --verify-data`; if it passes, a compact in the same job.
     Verify,
     /// `check --repair`, then a check (or verify).
     Repair {
@@ -209,9 +210,15 @@ async fn op_steps(
     match op {
         Op::Init | Op::AutoInit => init(d, repo, op == Op::AutoInit, run, stop).await?,
         Op::Prune => return prune(d, repo, run, stop).await,
-        Op::Compact => compact(d, repo, run, stop).await?,
+        Op::Compact => {
+            d.log(
+                run,
+                "a compact runs only straight after a passing verify, so verifying first",
+            );
+            verify_and_compact(d, repo, run, stop).await?
+        }
         Op::Check => check(d, repo, false, run, stop).await?,
-        Op::Verify => check(d, repo, true, run, stop).await?,
+        Op::Verify => verify_and_compact(d, repo, run, stop).await?,
         Op::Repair { verify_data } => repair(d, repo, verify_data, run, stop).await?,
         Op::Reindex => reindex(d, repo, run, stop).await?,
         Op::Unfreeze => {
@@ -633,9 +640,8 @@ async fn prune(
     } else {
         r.require(&format!("prune of {host}'s archives"))?;
     }
-    server_borg(d, repo, borg::compact_args(), run, stop)
-        .await?
-        .require("compact")?;
+    // No compact: until one, anything deleted (by prune, or by a client
+    // that got past the tamper check) can still be rolled back.
     reconcile(d, repo, None, run, stop).await?;
     Ok(status)
 }
@@ -660,9 +666,25 @@ async fn before_deleting(
     reconcile(d, repo, Some(t), run, stop).await
 }
 
-async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
+/// A verify, and if it passes, a compact, under the one repo lock. borg 1's
+/// append-only mode keeps what a client deleted or overwrote (a client
+/// with the passphrase can put new contents under an existing chunk id,
+/// which only `--verify-data` sees) until a compact. Compacting straight
+/// after a passing verify, with no client in between, never makes damage
+/// permanent.
+async fn verify_and_compact(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<(), JobError> {
+    check(d, repo, true, run, stop).await?;
     refuse_if_damaged(d, repo, "compact")?;
     before_deleting(d, repo, "compact", run, stop).await?;
+    d.log(
+        run,
+        "verify passed: compacting (frees the space prune released)",
+    );
     server_borg(d, repo, borg::compact_args(), run, stop)
         .await?
         .require("compact")?;

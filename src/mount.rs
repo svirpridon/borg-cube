@@ -16,7 +16,7 @@ use crate::config::{Host, Repo};
 use crate::daemon::{Daemon, now};
 use crate::ipc::{ArchiveInfo, Event, MountInfo, RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, Reason, Stop};
-use crate::shell::quote;
+use crate::shell::{ere_literal, quote};
 use crate::ssh::{Master, Target};
 use crate::{client, paths};
 
@@ -599,7 +599,7 @@ impl Job {
             // borg mount's own process: find it by its mount point.
             s.push_str(&format!(
                 "for p in $(pgrep -f -- {pat}); do kill -INT \"$p\" 2>/dev/null; done\nsleep 2\n",
-                pat = quote(&format!("mount --foreground.* {}$", p.dir))
+                pat = quote(&format!("mount --foreground.* {}$", ere_literal(&p.dir)))
             ));
             s.push_str(&format!(
                 "if {}; then {} 2>/dev/null; fi\nrmdir -- {} 2>/dev/null\n",

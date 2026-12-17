@@ -18,9 +18,48 @@ pub fn join<S: AsRef<str>>(words: &[S]) -> String {
         .join(" ")
 }
 
+/// `s` as a POSIX extended regex that matches only itself (for `pgrep`).
+pub fn ere_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ere_literals() {
+        assert_eq!(ere_literal("/home/me/x"), "/home/me/x");
+        assert_eq!(
+            ere_literal("a.b*c$(d)[e]{f}|g+h?i^j\\k"),
+            "a\\.b\\*c\\$\\(d\\)\\[e\\]\\{f\\}\\|g\\+h\\?i\\^j\\\\k"
+        );
+        // grep -E agrees: the escaped pattern matches the text, and only it.
+        let text = "/m/a.b (1)+[x]";
+        let pat = ere_literal(text);
+        let run = |input: &str| {
+            std::process::Command::new("grep")
+                .args(["-qxE", "--", &pat])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin.take().unwrap().write_all(input.as_bytes())?;
+                    c.wait()
+                })
+                .unwrap()
+                .success()
+        };
+        assert!(run(text));
+        assert!(!run("/m/aXb (1)+[x]"));
+    }
 
     #[test]
     fn plain_words_stay_plain() {

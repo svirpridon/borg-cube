@@ -6,8 +6,7 @@
 {% for r in frozen %}
 <div class="banner bad">
   <b>Repo {{ r.name }} is frozen</b> since {{ r.frozen.at|time }}: {{ r.frozen.reason }}
-  <p>No prune, compact or check runs until someone has looked. Borg's docs explain how to roll back an append-only repo's transactions.</p>
-  {{ m.btn("unfreeze", "Unfreeze " ~ r.name, back, repo=r.name, cls="danger") }}
+  <p>No prune, compact or check runs until someone has looked. Borg's docs explain how to roll back an append-only repo's transactions. Unfreezing accepts the repo as it is, so it is done on the server: <code>borg-cube msg unfreeze {{ r.host }} {{ r.vault }}</code></p>
 </div>
 {% endfor %}
 
