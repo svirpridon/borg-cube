@@ -45,7 +45,7 @@ x bc-server mkdir -p /srv/borg/lost+found
 restart_server
 check "after a restart, it is created at <path>/<backup name>, without msg init" \
   wait_for 60 x bc-server test -f /srv/borg/h/config
-check "as init runs" sh -c "podman exec bc-server borg-cube msg runs --json | grep -q '\"repo\":\"h@localhost\",\"kind\":\"init\"[^}]*\"status\":\"Succeeded\"'"
+check "as init runs" wait_for 30 sh -c "podman exec bc-server borg-cube msg runs --json | grep -q '\"repo\":\"h@localhost\",\"kind\":\"init\"[^}]*\"status\":\"Succeeded\"'"
 
 step "per-target schedules"
 check "the scheduler backs up h → localhost" \

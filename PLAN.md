@@ -327,12 +327,24 @@ the remote repo host.
 - **Tamper check (append-only repos, local and remote).** In borg 1, a
   client's delete in an append-only repo is held back rather than refused,
   and a later server-side prune or compact makes it permanent. So after every
-  client job (create or mount), before any maintenance, compare the repo's
-  archive list with the index. If an archive is missing that borg-cube didn't
-  prune itself, **freeze the repo**: no prune, compact or check; show a red
-  banner in the UI with the missing archives and the last client job; log
-  loudly. `borg-cube msg unfreeze <host> <vault>` clears it, after a human has looked
-  (the borg docs explain how to roll back the repo's transaction log).
+  client job (create, mount, restore), and before borg-cube deletes
+  anything itself or rebuilds the index (prune, compact, repair, reindex),
+  check the repo. **Freeze it** if:
+  - an archive in the index is missing that borg-cube didn't prune itself;
+  - a new archive appeared that no borg-cube create reported making (the
+    create's `--json` archive id, kept with its run): a create makes one
+    archive, a mount or restore none (decision 56);
+  - an archive is dated more than an hour in the future: server-side
+    prune keeps the newest archives, so forged future-dated ones would make
+    it delete the real history (decision 56);
+  - the repo's key is not the copy borg-cube kept (decision 57).
+
+  A frozen repo gets no prune, compact, check, verify or reindex; the UI
+  shows a red banner with the reason and the job; the daemon logs loudly.
+  The step that found it fails, whether or not the freeze could be
+  recorded. `borg-cube msg unfreeze <host> <vault>` clears it, after a
+  human has looked (the borg docs explain how to roll back the repo's
+  transaction log), and accepts the repo's archives and key as they are.
 
 ### Borg
 
@@ -713,6 +725,7 @@ them all.
 | `reindex [<host>] [<vault>]` | rebuild archive rows from the repos (all, a host's, or one) |
 | `unfreeze <host> [<vault>]` | clear a tamper freeze, after a human has looked |
 | `break-lock <host> [<vault>]` | `borg break-lock`; refused while borg-cube itself holds the repo |
+| `key-export <host> [<vault>]` | print borg-cube's copy of the repo's key, to keep off the server with the passphrase (decision 57); not in the UI |
 | `setup-url` | reprint the passkey setup URL (setup mode only) |
 | `reset-passkeys` | forget every web passkey and session; back to setup mode, prints the new setup URL |
 | `health` | liveness probe; exit 0 or 1 (the container `HEALTHCHECK`) |
@@ -829,7 +842,7 @@ much smaller (re-measure at the next image build).
 |---|---|---|
 | `/etc/borg-cube/` | `config.toml` | directory bind mount, read-only (a directory: editors save by rename) |
 | `/run/secrets/borg-cube-*` | SSH keys, passphrases (see "Secrets") | podman secrets |
-| `/var/lib/borg-cube` | SQLite, run logs | volume |
+| `/var/lib/borg-cube` | SQLite, run logs, copies of the repos' keys (`keys/<repo>.key`) | volume |
 | `/run/borg-cube` | runtime: control socket, job and ControlMaster sockets, copied key, generated known_hosts | tmpfs |
 | `/srv/borg` (suggested) | local repos, if `[vault.localhost] path` points here | volume |
 | `8484/tcp` | web UI (plain HTTP, behind a TLS reverse proxy) | `-p` |
@@ -1434,5 +1447,44 @@ Made 2026-11-30, after a review for complexity:
     freeze it), then a check, or a verify with `--verify-data`. Not
     built: an automatic second repair after the next backup to heal
     zeroed chunks, and retiring a repo for a fresh one; both stay manual.
+
+Made 2026-12-15, after a review for data integrity and security
+(`REVIEW-PLAN.md` has the findings; two were reproduced against borg 1.4.5
+through an append-only `serve`):
+56. The tamper check also freezes a repo on **unexpected** archives (new,
+    but no borg-cube create reported making them) and **future-dated**
+    archives (more than an hour ahead). Why: a client can add archives
+    with `create --timestamp` in the future, named like borg-cube's;
+    server-side prune keeps the newest, so it deleted every real archive,
+    and the deletions were borg-cube's own, so the old check saw nothing.
+    Unexpected archives stay out of the index. A create whose link dropped
+    after borg committed (so its id never arrived) can freeze the repo
+    falsely; unfreeze after looking.
+57. borg-cube keeps a copy of each repo's key (`borg key export`, which
+    needs no passphrase) in `/var/lib/borg-cube/keys/<repo>.key`, saved
+    when `init` creates or first adopts the repo, compared at every later
+    `init` (daemon start), after every client job and before prune,
+    compact, repair and reindex; a different key freezes the repo. Why: a
+    client with the passphrase can rewrite the stored key through its
+    append-only tunnel (`key change-passphrase`, or `key import` of other
+    key material under a forged header) and lock the server out for good.
+    The data stays encrypted under the original master key, so `borg key
+    import` of the copy restores access. `msg key-export` prints the copy
+    (CLI only); `unfreeze` keeps the repo's current key as the copy (the
+    old copy is renamed, never deleted). Repokey needs the key *and* the
+    passphrase, so the docs say to keep both off the server.
+58. `reindex` runs the tamper check first: after a cancel or shutdown
+    skipped one, a reindex would otherwise erase the evidence.
+59. A tamper-check freeze fails the step that found it, so a prune or
+    compact never depends on reading the freeze back from SQLite.
+60. *(Decided, not built yet.)* Compact gets its own per-vault
+    `compact_schedule` (default monthly, after the verify) and runs only
+    if the last verify passed and the repo isn't frozen; the prune after a
+    session no longer compacts. Why: borg 1's append-only protection lasts
+    only until a compact, and borg-cube compacted hourly.
+61. *(Decided, not built yet.)* `unfreeze` is CLI-only, like `repair`: it
+    accepts a deletion that the next prune and compact make permanent, and
+    a stolen web session shouldn't be enough for that.
+62. No `serve --storage-quota` for now.
 
 Still open: none.

@@ -44,6 +44,36 @@ RUN printf '%s\n' '#!/bin/sh' \
       'fi' \
       'exec borg "$@"' > /usr/local/bin/evilborg && chmod 755 /usr/local/bin/evilborg
 
+# The same, slowly: a cancel can stop it before the tamper check runs.
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ "$1" = create ]; then' \
+      '  a=$(borg list --short | head -n 1)' \
+      '  [ -n "$a" ] && borg delete "::$a" && echo "slowevilborg deleted $a" >&2' \
+      '  shift; exec borg create --upload-ratelimit 2000 "$@"' \
+      'fi' \
+      'exec borg "$@"' > /usr/local/bin/slowevilborg && chmod 755 /usr/local/bin/slowevilborg
+
+# A compromised client that adds a future-dated archive named like
+# borg-cube's, so the server's prune would keep it and delete real ones.
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ "$1" = create ]; then' \
+      '  borg create --timestamp 2031-01-01T00:00:00 ::laptop-2031-01-01T00:00:00 /etc/hostname &&' \
+      '    echo "forgeborg added a future-dated archive" >&2' \
+      '  shift; exec borg create "$@"' \
+      'fi' \
+      'exec borg "$@"' > /usr/local/bin/forgeborg && chmod 755 /usr/local/bin/forgeborg
+
+# A compromised client that re-wraps the repo key in its own passphrase,
+# locking the server out (append-only doesn't stop it).
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ "$1" = create ]; then' \
+      '  BORG_NEW_PASSPHRASE=evil borg key change-passphrase &&' \
+      '    echo "rekeyborg changed the key passphrase" >&2' \
+      '  export BORG_PASSPHRASE=evil' \
+      '  shift; exec borg create "$@"' \
+      'fi' \
+      'exec borg "$@"' > /usr/local/bin/rekeyborg && chmod 755 /usr/local/bin/rekeyborg
+
 COPY tests/integration/watch.sh /test/watch.sh
 COPY tests/integration/webauthn.py /usr/local/bin/webauthn.py
 

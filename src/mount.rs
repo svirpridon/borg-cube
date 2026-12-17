@@ -367,7 +367,7 @@ impl Job {
 
         // The client had the repo (append-only, but borg 1 can still queue
         // a delete): the tamper check, as after a create.
-        client::tamper_check(d, &self.repo, &what, run, &mut stop).await;
+        client::tamper_check(d, &self.repo, &what, None, run, &mut stop).await;
         result
     }
 

@@ -125,6 +125,79 @@ for r in laptop@localhost laptop@offsite; do
 done
 check "prune works again" sh -c 'podman exec bc-server borg-cube msg prune laptop --wait >/dev/null'
 
+quiet() { "$@" >/dev/null 2>&1; }
+frozen() { # repo id
+  sh -c "podman exec bc-server borg-cube msg status --json | grep -q '\"name\":\"$1\"[^{}]*\"frozen\":{'"
+}
+both_frozen() {
+  wait_for 90 sh -c "test \"\$(podman exec bc-server borg-cube msg status --json | grep -o '\"frozen\":{' | wc -l)\" = 2"
+}
+
+step "the client is compromised (forgeborg adds a future-dated archive)"
+LAPTOP_BORG=forgeborg write_config ""
+restart_server
+n_real=$(server_borg laptop@localhost list --short | grep -vc 2031 || true)
+msg run laptop --wait >/dev/null 2>&1 || true
+check "both repos frozen by the tamper check" both_frozen
+check "idle" wait_idle 120
+st=$(status)
+check "freeze reason: an archive no backup reported" grep -q 'appeared that no borg-cube backup reported making' <<<"$st"
+check "freeze reason: an archive dated in the future" grep -q 'are dated in the future' <<<"$st"
+if msg prune laptop --wait >/dev/null 2>&1; then bad "prune ran with a forged archive"; else ok "prune refused"; fi
+check "the real archives are all still there" \
+  test "$(server_borg laptop@localhost list --short | grep -vc 2031 || true)" -ge "$n_real"
+check "the forged archive is not in the index" sh -c "! podman exec bc-server borg-cube msg archives laptop | grep -q 2031"
+write_config ""
+restart_server
+for r in laptop@localhost laptop@offsite; do
+  check "$r: delete the forged archive by hand" quiet server_borg $r delete ::laptop-2031-01-01T00:00:00
+  check "unfreeze $r" sh -c "podman exec bc-server borg-cube msg unfreeze ${r%@*} ${r#*@} --wait >/dev/null"
+done
+
+step "the client is compromised (rekeyborg changes the key's passphrase)"
+for r in laptop@localhost laptop@offsite; do
+  check "$r: borg-cube kept a copy of the key" x bc-server test -s "/var/lib/borg-cube/keys/$r.key"
+  check "$r: msg key-export prints it" sh -c "test \"\$(podman exec bc-server borg-cube msg key-export ${r%@*} ${r#*@})\" = \"\$(podman exec bc-server cat /var/lib/borg-cube/keys/$r.key)\""
+done
+check "the kept keys are private" sh -c "test \"\$(podman exec bc-server stat -c %a /var/lib/borg-cube/keys /var/lib/borg-cube/keys/laptop@localhost.key | tr '\n' ' ')\" = '700 600 '"
+LAPTOP_BORG=rekeyborg write_config ""
+restart_server
+msg run laptop --wait >/dev/null 2>&1 || true
+check "both repos frozen by the key check" both_frozen
+check "idle" wait_idle 120
+check "freeze reason: the key changed" grep -q "the repo's key changed" <<<"$(status)"
+if server_borg laptop@localhost list >/dev/null 2>&1; then bad "the repo still opens with the server's passphrase"; else ok "the server is locked out of the repo"; fi
+write_config ""
+restart_server
+for r in laptop@localhost laptop@offsite; do
+  check "$r: borg key import puts the kept key back" quiet server_borg $r key import '$BORG_REPO' "/var/lib/borg-cube/keys/$r.key"
+  check "$r: the repo opens again" quiet server_borg $r list
+  check "unfreeze $r" sh -c "podman exec bc-server borg-cube msg unfreeze ${r%@*} ${r#*@} --wait >/dev/null"
+done
+check "backups work again" sh -c 'podman exec bc-server borg-cube msg run laptop --wait >/dev/null'
+
+step "reindex after a tamper check that a cancel skipped"
+LAPTOP_BORG=slowevilborg write_config ""
+restart_server
+x bc-client sh -c 'head -c 20000000 /dev/urandom > /home/me/data/big && chown me:me /home/me/data/big'
+cid=$(json run laptop localhost | run_ids)
+check "slowevilborg create running ($cid)" wait_for_create "$cid"
+sleep 4
+msg cancel "$cid" >/dev/null
+check "idle" wait_idle 120
+check "the cancel skipped the tamper check" sh -c "podman exec bc-server borg-cube msg log $cid | grep -q 'tamper check skipped'"
+if frozen laptop@localhost; then bad "frozen before the reindex"; else ok "not frozen yet"; fi
+write_config ""
+restart_server
+x bc-client rm -f /home/me/data/big
+if msg reindex laptop localhost --wait >/dev/null 2>&1; then bad "reindex ran over the deletion"; else ok "reindex refused"; fi
+check "reindex froze the repo" frozen laptop@localhost
+check "freeze reason names the reindex" grep -q 'disappeared without borg-cube pruning them, found after reindex' <<<"$(status)"
+n_index=$(json archives laptop | count '"id":')
+n_repo=$(server_borg laptop@localhost list --short | grep -vc '\.checkpoint' || true)
+check "the deleted archive stays in the index ($n_index vs $n_repo)" test "$n_index" -gt "$n_repo"
+check "unfreeze laptop@localhost" sh -c 'podman exec bc-server borg-cube msg unfreeze laptop localhost --wait >/dev/null'
+
 step "locks: a check waits for a running create of the same repo"
 write_config '
 [backup.slow]

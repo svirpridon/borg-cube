@@ -234,6 +234,16 @@ pub fn break_lock_args() -> Vec<String> {
     argv!["break-lock"]
 }
 
+/// The repo's key (repokey: stored in the repo's `config`), printed to
+/// stdout. It is still protected by the passphrase, and exporting it
+/// doesn't need the passphrase. A client can rewrite the stored key
+/// through its append-only tunnel (`key change-passphrase`, or `key
+/// import` of other key material), so the server keeps a copy and
+/// compares it after every client job.
+pub fn key_export_args() -> Vec<String> {
+    argv!["key", "export"]
+}
+
 /// The repo URL the *server's* borg uses: the local path, or ssh to the
 /// repo host.
 pub fn server_repo_url(repo: &Repo) -> String {
@@ -406,6 +416,32 @@ pub fn is_checkpoint(name: &str) -> bool {
 /// True if borg's stderr says the repo doesn't exist yet.
 pub fn is_missing_repo_error(message: &str) -> bool {
     message.contains("does not exist") || message.contains("is not a valid repository")
+}
+
+/// True if borg's stderr says the passphrase doesn't open the repo's key.
+pub fn is_wrong_passphrase_error(message: &str) -> bool {
+    message.starts_with("Passphrase supplied") && message.contains("is incorrect")
+}
+
+/// The output of `key export`, if it looks like a borg key ("BORG_KEY
+/// <repo id>" and the key's base64), with line endings normalised.
+pub fn parse_key_export(stdout: &str) -> Option<String> {
+    let lines: Vec<&str> = stdout.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|l| l.starts_with("BORG_KEY "))?;
+    let key: Vec<&str> = lines[first..]
+        .iter()
+        .copied()
+        .take_while(|l| !l.is_empty())
+        .collect();
+    (key.len() > 1).then(|| key.join("\n") + "\n")
+}
+
+/// An archive's `start` from `list --json` as unix seconds. borg 1.4
+/// prints it in the server's local time, without a zone.
+pub fn start_unix(start: &str) -> Option<i64> {
+    let t = chrono::NaiveDateTime::parse_from_str(start, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    let t = t.and_local_timezone(chrono::Local).earliest()?;
+    Some(t.timestamp())
 }
 
 /// One line of `--log-json` stderr.
@@ -707,6 +743,38 @@ sources = ["/home"]
         assert_eq!(a[0].stats.as_ref().unwrap().nfiles, 1);
         assert_eq!(a[0].hostname.as_deref(), Some("laptop"));
         assert!(parse_archives("nope").is_err());
+    }
+
+    #[test]
+    fn key_exports() {
+        assert_eq!(key_export_args(), ["key", "export"]);
+        let out = "BORG_KEY 7d0a61\r\nhqlhbGdv\nrbnbzmq8\n\n";
+        assert_eq!(
+            parse_key_export(out).as_deref(),
+            Some("BORG_KEY 7d0a61\nhqlhbGdv\nrbnbzmq8\n")
+        );
+        assert_eq!(
+            parse_key_export("borg-cube-pid 3\nBORG_KEY 7d\nabc\n").as_deref(),
+            Some("BORG_KEY 7d\nabc\n")
+        );
+        assert_eq!(parse_key_export("BORG_KEY 7d\n"), None, "no key data");
+        assert_eq!(parse_key_export("nope"), None);
+        assert!(is_wrong_passphrase_error(
+            "Passphrase supplied in BORG_PASSPHRASE, by BORG_PASSCOMMAND, or via BORG_PASSPHRASE_FD is incorrect."
+        ));
+        assert!(!is_wrong_passphrase_error("Repository x does not exist."));
+    }
+
+    #[test]
+    fn archive_start_times() {
+        let t = start_unix("2026-11-30T08:20:16.000000").unwrap();
+        let back = chrono::DateTime::from_timestamp(t, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .naive_local();
+        assert_eq!(back.to_string(), "2026-11-30 08:20:16");
+        assert!(start_unix("2026-11-30T08:20:16").is_some());
+        assert_eq!(start_unix("s"), None);
     }
 
     #[test]

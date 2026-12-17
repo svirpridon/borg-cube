@@ -179,6 +179,17 @@ pub enum Request {
         /// The vault (default: the host's first).
         vault: Option<String>,
     },
+    /// Print borg-cube's copy of a repo's key (`borg key export`). CLI only.
+    ///
+    /// With repokey encryption the key lives in the repo, protected by the
+    /// passphrase: keep this copy and the passphrase off this server, since
+    /// the repo can't be read without both. Restore it with `borg key
+    /// import`.
+    KeyExport {
+        host: String,
+        /// The vault (default: the host's first).
+        vault: Option<String>,
+    },
     /// Reprint the passkey setup URL (setup mode only).
     SetupUrl,
     /// Forget every web passkey and print a new setup URL.
@@ -207,6 +218,7 @@ pub enum Response {
     Mounts(Vec<MountInfo>),
     Mounted(MountInfo),
     SetupUrl { url: String },
+    Key { repo: String, key: String },
 }
 
 pub type Reply = Result<Response, String>;

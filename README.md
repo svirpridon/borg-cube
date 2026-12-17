@@ -56,7 +56,7 @@ for `main`), for amd64 and arm64. It contains borg 1.4.
    podman secret create borg-cube-ssh-key ./id_ed25519 && shred -u ./id_ed25519
    ```
 2. **A passphrase per backed-up host**, used for all of its repos (keep a
-   copy somewhere safe: without it the repos can't be read):
+   copy somewhere safe, with each repo's key: see "Keys" below):
    ```sh
    head -c 32 /dev/urandom | base64 > laptop.pass
    podman secret create borg-cube-passphrase-laptop.lan ./laptop.pass
@@ -204,11 +204,26 @@ vault's directory already holds something, so a disk that didn't mount
 doesn't get a fresh empty repo; `msg init <host> localhost` creates one
 regardless.
 
-**A frozen repo** means an archive vanished without borg-cube pruning it —
-a client deleted it through its tunnel. Prune, compact, check and verify stop for
-that repo. With append-only repos (the default) the deletion can be rolled
-back: see borg's documentation on append-only mode. Then
-`borg-cube msg unfreeze <host> <vault>` accepts the repo as it is.
+**Keys.** Repos use borg's repokey encryption: the key is stored in the
+repo, protected by the host's passphrase, and the repo can't be read
+without both. borg-cube keeps a copy of each repo's key in
+`/var/lib/borg-cube/keys/<host>@<vault>.key` (on the state volume) and
+checks after every client job that the repo still has it.
+`borg-cube msg key-export <host> <vault>` prints that copy: keep it with
+the passphrase, off the server. To put it back (after a client replaced
+it, or if the repo's `config` file is damaged), run `borg key import
+<repo> <file>` with the passphrase in `BORG_PASSPHRASE`.
+
+**A frozen repo** means the tamper check found something a client may
+have done through its tunnel: an archive vanished without borg-cube
+pruning it, an archive appeared that no borg-cube backup reported making,
+an archive is dated in the future (which would make prune delete the real
+ones), or the repo's key changed. Prune, compact, check, verify and
+reindex stop for that repo; backups go on. With append-only repos (the
+default) a deletion can be rolled back: see borg's documentation on
+append-only mode. Remove unexpected archives by hand, and put a changed
+key back as above. Then `borg-cube msg unfreeze <host> <vault>` accepts the
+repo as it is (its archives and its key).
 
 **A damaged repo** (a check or verify failed): find the cause first —
 `memtest86+`, `smartctl`, `dmesg` — because a repair on faulty hardware

@@ -491,5 +491,6 @@ fn print_human(resp: &Response) {
         }
         Response::Mounted(m) => println!("{}", mount_line(m)),
         Response::SetupUrl { url } => println!("{url}"),
+        Response::Key { key, .. } => print!("{key}"),
     }
 }

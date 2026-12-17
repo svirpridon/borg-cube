@@ -467,6 +467,29 @@ impl Db {
         tx.commit().map_err(e)
     }
 
+    /// The ids of the archives borg-cube's creates of `repo` reported
+    /// making (from `create --json`, kept with each run). The tamper check
+    /// accepts a new archive only if it is one of these.
+    pub fn reported_archives(&self, repo: &str) -> R<HashSet<String>> {
+        let c = self.c();
+        let mut st = c
+            .prepare(
+                "SELECT stats_json FROM runs
+                 WHERE repo = ?1 AND kind = 'create' AND stats_json IS NOT NULL",
+            )
+            .map_err(e)?;
+        let rows = st
+            .query_map([repo], |r| r.get::<_, String>(0))
+            .map_err(e)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?;
+        Ok(rows
+            .iter()
+            .filter_map(|j| serde_json::from_str::<ArchiveStats>(j).ok())
+            .map(|a| a.id)
+            .collect())
+    }
+
     pub fn clear_archives(&self, repo: &str) -> R<()> {
         self.c()
             .execute("DELETE FROM archives WHERE repo = ?1", [repo])
@@ -754,6 +777,27 @@ mod tests {
         assert_eq!(got[0].stats.as_ref().unwrap().nfiles, 2);
         db.apply_archives("r", &[], &["x".into()]).unwrap();
         assert_eq!(db.archive_count("r").unwrap(), 0);
+    }
+
+    #[test]
+    fn reported_archives_come_from_creates_of_the_repo() {
+        let db = Db::memory();
+        let made = |id: &str, kind: RunKind, repo: &str, archive: &str| {
+            let mut r = run(id, RunStatus::Succeeded);
+            r.kind = kind;
+            r.repo = repo.into();
+            r.archive = Some(ArchiveStats {
+                id: archive.into(),
+                ..Default::default()
+            });
+            db.save_run(&r).unwrap();
+        };
+        made("1-001", RunKind::Create, "laptop@localhost", "aa");
+        made("1-002", RunKind::Create, "laptop@offsite", "bb");
+        made("1-003", RunKind::Mount, "laptop@localhost", "cc");
+        db.save_run(&run("1-004", RunStatus::Failed)).unwrap();
+        let got = db.reported_archives("laptop@localhost").unwrap();
+        assert_eq!(got, ["aa".to_string()].into());
     }
 
     #[test]

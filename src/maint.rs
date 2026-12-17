@@ -13,11 +13,12 @@ use tracing::{info, warn};
 
 use crate::borg;
 use crate::config::{Config, Repo, RepoLocation};
-use crate::daemon::{Daemon, NO_RUN, now};
+use crate::daemon::{Daemon, NO_RUN, fmt_time, now};
 use crate::db::RepoState;
 use crate::index;
 use crate::ipc::{RunKind, RunStatus};
 use crate::job::{self, Finished, JobError, STOP_GRACE, Stop};
+use crate::paths;
 use crate::secrets;
 use crate::shell::join;
 
@@ -214,7 +215,12 @@ async fn op_steps(
         Op::Repair { verify_data } => repair(d, repo, verify_data, run, stop).await?,
         Op::Reindex => reindex(d, repo, run, stop).await?,
         Op::Unfreeze => {
+            // Accept the repo as it is: its archives, and its key (if it
+            // opens with the passphrase, which the listing just showed).
             reconcile(d, repo, None, run, stop).await?;
+            if let Some(key) = export_key(d, repo, run, stop).await? {
+                save_key(d, repo, &key, run)?;
+            }
             d.unfreeze(&repo.name);
             d.log(run, "repo unfrozen; the index now matches the repo");
         }
@@ -238,8 +244,39 @@ async fn init(
 ) -> Result<(), JobError> {
     let url = borg::server_repo_url(repo);
     let listed = server_borg(d, repo, borg::list_args(), run, stop).await?;
-    if listed.ok() {
+    let wrong_passphrase =
+        (listed.last_error.as_deref()).is_some_and(borg::is_wrong_passphrase_error);
+    if listed.ok() || wrong_passphrase {
         d.log(run, format!("repo {} already exists at {url}", repo.name));
+        // Before any client gets to it: keep a copy of its key, or check
+        // that it still has the one borg-cube kept.
+        match saved_key(&repo.name)? {
+            Some(_) => check_key(d, repo, &format!("init {run}"), run, stop).await?,
+            None => match export_key(d, repo, run, stop).await? {
+                Some(key) => save_key(d, repo, &key, run)?,
+                None => d.log(
+                    run,
+                    "the repo has no key to keep a copy of (not encrypted, or a keyfile repo)",
+                ),
+            },
+        }
+        let listed = listed.require("opening the repo")?;
+        // Adopting a repo borg-cube has no index of yet: what's there now
+        // is where the tamper check starts from.
+        if d.db.archive_count(&repo.name)? == 0 {
+            let keep: Vec<_> = borg::parse_archives(&listed.stdout)
+                .map_err(|e| format!("listing archives: {e}"))?
+                .into_iter()
+                .filter(|a| !borg::is_checkpoint(&a.name))
+                .collect();
+            if !keep.is_empty() {
+                d.db.apply_archives(&repo.name, &keep, &[])?;
+                d.log(
+                    run,
+                    format!("index: adopted the repo's {} archive(s)", keep.len()),
+                );
+            }
+        }
         return Ok(());
     }
     if !listed
@@ -261,10 +298,18 @@ async fn init(
         .require("init")?;
     // A new repo: whatever the index held under this name is stale.
     d.db.clear_archives(&repo.name)?;
+    match export_key(d, repo, run, stop).await? {
+        Some(key) => save_key(d, repo, &key, run)?,
+        None => return Err("init: the new repo has no key to export".to_string().into()),
+    }
     d.log(
         run,
-        "repo created (repokey: the key is in the repo, protected by the passphrase; \
-         keep a copy of the passphrase outside this server)",
+        format!(
+            "repo created (repokey: the key is in the repo, protected by the passphrase). \
+             Keep the key and the passphrase outside this server: the repo can't be read \
+             without both (`borg-cube msg key-export {} {}`)",
+            repo.host, repo.vault
+        ),
     );
     Ok(())
 }
@@ -295,45 +340,211 @@ fn refuse_if_frozen(d: &Daemon, repo: &Repo, what: &str) -> Result<(), String> {
     }
 }
 
-/// List the repo and update the index. With `tamper_after`, archives that
-/// vanished freeze the repo (they stay in the index as evidence); without
-/// it, they are dropped (borg-cube just pruned them itself).
+/// What the tamper check vets: a client job that had the repo, or the
+/// state of the repo before borg-cube deletes anything itself.
+pub struct Tamper<'a> {
+    /// The job, for the freeze reason ("create 5-001 from laptop").
+    pub after: &'a str,
+    /// The archive the job's create reported making (not yet recorded
+    /// with its run).
+    pub made: Option<&'a str>,
+}
+
+/// List the repo and update the index. With `tamper`, the tamper check:
+/// archives that vanished, new archives no borg-cube create reported, and
+/// archives dated in the future freeze the repo and fail the step (the
+/// vanished ones stay in the index as evidence; the unexpected ones stay
+/// out of it). Without it, the index follows the repo (borg-cube just
+/// pruned or repaired it itself, or a human unfroze it).
 pub async fn reconcile(
     d: &Arc<Daemon>,
     repo: &Repo,
-    tamper_after: Option<&str>,
+    tamper: Option<Tamper<'_>>,
     run: &str,
     stop: &mut Stop,
 ) -> Result<(), JobError> {
-    let r = server_borg(d, repo, borg::list_args(), run, stop)
-        .await?
-        .require("listing archives")?;
+    let r = server_borg(d, repo, borg::list_args(), run, stop).await?;
+    // With a kept key, `check_key` has already told a replaced key from a
+    // wrong passphrase secret; without one, assume the worst.
+    if let Some(t) = &tamper
+        && (r.last_error.as_deref()).is_some_and(borg::is_wrong_passphrase_error)
+        && saved_key(&repo.name)?.is_none()
+    {
+        let reason = format!(
+            "the repo no longer opens with its passphrase, found after {}: a client may have \
+             replaced its key. {}",
+            t.after,
+            key_restore_hint(repo)
+        );
+        return Err(freeze(d, repo, run, reason));
+    }
+    let r = r.require("listing archives")?;
     let listed = borg::parse_archives(&r.stdout).map_err(|e| format!("listing archives: {e}"))?;
     let indexed = d.db.archives(&repo.name)?;
     let diff = index::diff(&indexed, &listed, borg::is_checkpoint);
-    let drop: Vec<String> = match tamper_after {
-        Some(_) => Vec::new(),
-        None => diff.missing.iter().map(|a| a.id.clone()).collect(),
+    let in_repo = (listed.iter())
+        .filter(|a| !borg::is_checkpoint(&a.name))
+        .count();
+    let Some(t) = tamper else {
+        let drop: Vec<String> = diff.missing.iter().map(|a| a.id.clone()).collect();
+        d.db.apply_archives(&repo.name, &diff.new, &drop)?;
+        d.log(
+            run,
+            format!(
+                "index: {in_repo} archive(s) in the repo, {} new, {} gone",
+                diff.new.len(),
+                drop.len()
+            ),
+        );
+        return Ok(());
     };
-    d.db.apply_archives(&repo.name, &diff.new, &drop)?;
+    let mut made = d.db.reported_archives(&repo.name)?;
+    made.extend(t.made.map(String::from));
+    let unexpected = index::unexpected(&diff.new, &made);
+    let accepted: Vec<_> = (diff.new.into_iter())
+        .filter(|a| !unexpected.contains(a))
+        .collect();
+    d.db.apply_archives(&repo.name, &accepted, &[])?;
+    let found = index::Tampering {
+        missing: diff.missing,
+        unexpected,
+        future: index::future(&listed, now() as i64, borg::start_unix),
+    };
     d.log(
         run,
         format!(
-            "index: {} archive(s) in the repo, {} new, {} gone",
-            listed
-                .iter()
-                .filter(|a| !borg::is_checkpoint(&a.name))
-                .count(),
-            diff.new.len(),
-            diff.missing.len()
+            "index: {in_repo} archive(s) in the repo, {} new, {} gone, {} unexpected, {} future-dated",
+            accepted.len(),
+            found.missing.len(),
+            found.unexpected.len(),
+            found.future.len()
         ),
     );
-    if let (Some(after), false) = (tamper_after, diff.missing.is_empty()) {
-        let reason = index::freeze_reason(&diff.missing, after);
-        d.freeze(&repo.name, &reason);
-        d.log(run, format!("REPO FROZEN: {reason}"));
+    if found.is_empty() {
+        return Ok(());
     }
+    Err(freeze(d, repo, run, index::freeze_reason(&found, t.after)))
+}
+
+/// Freeze the repo; the error stops whatever step found the reason, even
+/// if the freeze couldn't be recorded.
+fn freeze(d: &Daemon, repo: &Repo, run: &str, reason: String) -> JobError {
+    d.freeze(&repo.name, &reason);
+    d.log(run, format!("REPO FROZEN: {reason}"));
+    JobError::Failed(format!("repo {} is frozen: {reason}", repo.name))
+}
+
+// ---------------------------------------------------------------- keys
+
+/// Where borg-cube keeps its copy of a repo's key.
+pub fn key_file(repo: &str) -> std::path::PathBuf {
+    paths::keys_dir().join(format!("{repo}.key"))
+}
+
+/// borg-cube's copy of the repo's key, if it has one.
+pub fn saved_key(repo: &str) -> Result<Option<String>, String> {
+    let p = key_file(repo);
+    match std::fs::read_to_string(&p) {
+        Ok(k) => Ok(Some(k)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+/// Keep `key` as the repo's key. A different one kept before is renamed
+/// (`<repo>.key.<time>`), never deleted.
+fn save_key(d: &Daemon, repo: &Repo, key: &str, run: &str) -> Result<(), String> {
+    let p = key_file(&repo.name);
+    let io = |e: std::io::Error| format!("{}: {e}", p.display());
+    secrets::ensure_private_dir(&paths::keys_dir())?;
+    match saved_key(&repo.name)? {
+        Some(old) if old == key => return Ok(()),
+        Some(_) => {
+            let aside = p.with_extension(format!("key.{}", fmt_time(now()).replace(':', "-")));
+            std::fs::rename(&p, &aside).map_err(io)?;
+            d.log(
+                run,
+                format!("kept the previous copy of the key as {}", aside.display()),
+            );
+        }
+        None => {}
+    }
+    let tmp = p.with_extension("key.new");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(io)?;
+        f.write_all(key.as_bytes()).map_err(io)?;
+        f.sync_all().map_err(io)?;
+    }
+    std::fs::rename(&tmp, &p).map_err(io)?;
+    d.log(
+        run,
+        format!("saved a copy of the repo key: {}", p.display()),
+    );
     Ok(())
+}
+
+/// The repo's key as `key export` prints it; None if the repo has none
+/// (not encrypted, or a keyfile repo).
+async fn export_key(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<Option<String>, JobError> {
+    let r = server_borg(d, repo, borg::key_export_args(), run, stop).await?;
+    if !r.ok() {
+        d.log(run, r.error("key export"));
+        return Ok(None);
+    }
+    Ok(borg::parse_key_export(&r.stdout))
+}
+
+fn key_restore_hint(repo: &Repo) -> String {
+    format!(
+        "borg-cube's copy of the key is {}; after looking at the client, put it back with \
+         `borg key import` (README, \"Recovery\"), then `borg-cube msg unfreeze {} {}`",
+        key_file(&repo.name).display(),
+        repo.host,
+        repo.vault
+    )
+}
+
+/// Does the repo still have the key borg-cube kept? A client with the
+/// passphrase can rewrite it through its tunnel (append-only doesn't stop
+/// that); a different key freezes the repo.
+pub async fn check_key(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    after: &str,
+    run: &str,
+    stop: &mut Stop,
+) -> Result<(), JobError> {
+    let Some(saved) = saved_key(&repo.name)? else {
+        d.log(
+            run,
+            "no copy of the repo key to compare with (it is kept when the daemon checks the \
+             repo at start)",
+        );
+        return Ok(());
+    };
+    let now = export_key(d, repo, run, stop).await?;
+    if now.as_deref() == Some(saved.as_str()) {
+        return Ok(());
+    }
+    let reason = format!(
+        "the repo's key changed, found after {after}: it is not the copy borg-cube kept, so a \
+         client may have replaced it. {}",
+        key_restore_hint(repo)
+    );
+    Err(freeze(d, repo, run, reason))
 }
 
 async fn prune(
@@ -365,9 +576,9 @@ async fn prune(
     Ok(status)
 }
 
-/// Before borg-cube deletes anything itself: refuse a frozen repo, and make
-/// sure nothing vanished since the index was last brought up to date (that
-/// freezes it too).
+/// Before borg-cube deletes anything itself (or rebuilds the index): refuse
+/// a frozen repo, and run the tamper check, so nothing a client did since
+/// the last one is made permanent or forgotten.
 async fn before_deleting(
     d: &Arc<Daemon>,
     repo: &Repo,
@@ -376,9 +587,13 @@ async fn before_deleting(
     stop: &mut Stop,
 ) -> Result<(), JobError> {
     refuse_if_frozen(d, repo, what)?;
-    reconcile(d, repo, Some(&format!("{what} {run}")), run, stop).await?;
-    refuse_if_frozen(d, repo, what)?;
-    Ok(())
+    let after = format!("{what} {run}");
+    check_key(d, repo, &after, run, stop).await?;
+    let t = Tamper {
+        after: &after,
+        made: None,
+    };
+    reconcile(d, repo, Some(t), run, stop).await
 }
 
 async fn compact(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
@@ -488,6 +703,9 @@ async fn repair(
 
 async fn reindex(d: &Arc<Daemon>, repo: &Repo, run: &str, stop: &mut Stop) -> Result<(), JobError> {
     refuse_if_frozen(d, repo, "reindex (it would erase the evidence)")?;
+    // A tamper check skipped by a cancel or shutdown would otherwise have
+    // its evidence wiped here.
+    before_deleting(d, repo, "reindex", run, stop).await?;
     d.log(run, "reading every archive's stats (this can take a while)");
     let r = server_borg(d, repo, borg::info_args(), run, stop)
         .await?

@@ -29,6 +29,12 @@ pub fn logs_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
+/// borg-cube's copies of the repos' keys (`borg key export`), one file
+/// per repo: `<host>@<vault>.key`.
+pub fn keys_dir() -> PathBuf {
+    state_dir().join("keys")
+}
+
 /// tmpfs in the container: control socket, job sockets, ControlMaster
 /// sockets and the generated known_hosts.
 pub fn runtime_dir() -> PathBuf {

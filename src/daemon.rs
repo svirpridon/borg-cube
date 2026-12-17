@@ -679,6 +679,17 @@ impl Daemon {
                 crate::restore::start(self, h, r, &archive, paths, to)
                     .map(|run| Response::Started { runs: vec![run] })
             }
+            Request::KeyExport { host, vault } => {
+                let (_, r) = self.target(&host, vault.as_deref())?;
+                match maint::saved_key(&r.name)? {
+                    Some(key) => Ok(Response::Key { repo: r.name, key }),
+                    None => Err(format!(
+                        "no copy of {}'s key yet: it is kept when the daemon checks the repo at \
+                         start (or `borg-cube msg init {} {}`)",
+                        r.name, r.host, r.vault
+                    )),
+                }
+            }
             Request::SetupUrl => self
                 .web
                 .setup_url(&self.db, &self.config())

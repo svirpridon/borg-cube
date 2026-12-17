@@ -359,19 +359,35 @@ pub async fn in_tunnel(
     let touched = undo.forward.is_some();
     teardown(d, m, run, undo).await;
     if touched {
-        tamper_check(d, repo, what, run, stop).await;
+        let made = result.archive.as_ref().map(|a| a.id.as_str());
+        tamper_check(d, repo, what, made, run, stop).await;
     }
     result
 }
 
 /// The tamper check (PLAN.md "Split-brain operations") after a client had
-/// the repo: did anything disappear? `what` names the job, for the freeze
-/// reason. Skipped when the job is stopping; the next job on the repo runs
-/// it.
-pub async fn tamper_check(d: &Arc<Daemon>, repo: &Repo, what: &str, run: &str, stop: &mut Stop) {
+/// the repo: is its key still the one borg-cube kept, did anything
+/// disappear, did anything appear besides the archive the job reported
+/// making (`made`), is anything dated in the future? `what` names the job,
+/// for the freeze reason. Skipped when the job is stopping; the next
+/// client job, prune, compact, repair or reindex of the repo runs it.
+pub async fn tamper_check(
+    d: &Arc<Daemon>,
+    repo: &Repo,
+    what: &str,
+    made: Option<&str>,
+    run: &str,
+    stop: &mut Stop,
+) {
     let r = match stop.now() {
         Some(r) => Err(JobError::Stopped(r)),
-        None => maint::reconcile(d, repo, Some(what), run, stop).await,
+        None => match maint::check_key(d, repo, what, run, stop).await {
+            Ok(()) => {
+                let t = maint::Tamper { after: what, made };
+                maint::reconcile(d, repo, Some(t), run, stop).await
+            }
+            Err(e) => Err(e),
+        },
     };
     match r {
         Ok(()) => {}
