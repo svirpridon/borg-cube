@@ -34,7 +34,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
     name = "borg-cube",
-    version,
+    version = daemon::VERSION,
     about = "Pull-style borg backups with server-held repos and keys"
 )]
 struct Cli {

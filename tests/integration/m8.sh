@@ -18,7 +18,8 @@ trap 'cleanup; cleanup_secrets; [[ ${KEEP-} == 1 ]] || podman volume rm -f bc-te
 build
 if [[ -z ${IMAGE-} ]]; then
   step "release image"
-  podman build -q --format docker -t "$prod" . >/dev/null
+  podman build -q --format docker --build-arg VERSION=v9.9.9 -t "$prod" . >/dev/null
+  check "the binary reports the tag it was built from" sh -c "podman run --rm $prod --version | grep -qx 'borg-cube 9.9.9'"
 fi
 size=$(podman image inspect "$prod" --format '{{.Size}}')
 ok "$prod: $((size / 1000000)) MB"

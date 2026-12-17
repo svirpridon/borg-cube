@@ -12,9 +12,12 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# The git commit, shown by `msg version` (CI sets it).
+# The git commit and, on a tag push, the tag; shown by `msg version` and
+# the web UI (CI sets them). Without VERSION, Cargo.toml's version is used.
 ARG GIT_SHA=
-RUN BORG_CUBE_GIT_SHA="$GIT_SHA" cargo build --release --locked \
+ARG VERSION=
+RUN BORG_CUBE_GIT_SHA="$GIT_SHA" BORG_CUBE_VERSION="$VERSION" \
+    cargo build --release --locked \
  && cp target/release/borg-cube /borg-cube
 
 # 2. The image.

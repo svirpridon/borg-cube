@@ -1486,5 +1486,9 @@ through an append-only `serve`):
     accepts a deletion that the next prune and compact make permanent, and
     a stolen web session shouldn't be enough for that.
 62. No `serve --storage-quota` for now.
+63. The version a binary reports is the git tag it was built from: on a
+    `v*` tag push `image.yml` passes it as the `VERSION` build arg
+    (`BORG_CUBE_VERSION`, "v" dropped). Other builds report Cargo.toml's
+    version. A release is just a tag; Cargo.toml needn't be bumped.
 
 Still open: none.

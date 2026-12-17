@@ -28,7 +28,20 @@ use crate::locks::{Locks, RepoGuard};
 use crate::maint::{self, Op};
 use crate::{control, mount, paths, runner, sched, secrets, web};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release version: the git tag the image was built from
+/// (`BORG_CUBE_VERSION` at build time, leading "v" dropped; the image build
+/// sets it on tag pushes), else Cargo.toml's.
+pub const VERSION: &str = match option_env!("BORG_CUBE_VERSION") {
+    Some(s) if !s.is_empty() => without_v(s),
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+const fn without_v(tag: &str) -> &str {
+    match tag.as_bytes() {
+        [b'v', _, ..] => tag.split_at(1).1,
+        _ => tag,
+    }
+}
 /// The git commit the binary was built from (`BORG_CUBE_GIT_SHA` at build
 /// time; the image build sets it), else "dev". Shown by `msg version`.
 pub const BUILD: &str = match option_env!("BORG_CUBE_GIT_SHA") {
@@ -1038,6 +1051,13 @@ pub async fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_versions() {
+        assert_eq!(without_v("v0.1.4"), "0.1.4");
+        assert_eq!(without_v("0.1.4"), "0.1.4");
+        assert_eq!(without_v("v"), "v");
+    }
 
     #[test]
     fn health_fails_when_the_scheduler_stalls() {
