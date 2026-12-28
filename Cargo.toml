@@ -27,7 +27,7 @@ croner = "5"
 # croner's time type; `Local` follows the container's TZ (already in the tree via croner)
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # run history, target state, archive index (bundled: no system libsqlite in the static build)
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 # kill(2) with SIGTERM/SIGINT for server-side borg; already in the tree via tokio
 libc = "0.2"
 # web UI: HTTP server, routing, forms, server-sent events (hyper underneath)
